@@ -43,7 +43,7 @@ class SessionManager:
         with self._lock:
             return self._active
 
-    def start_session(self) -> SessionResources:
+    def start_session(self, *, start_paused: bool = False) -> SessionResources:
         """새 UUID 세션 및 sessions/<id>/frames 디렉터리를 준비한다.
 
         metadata.db는 맥락 관리가 필요할 때 생성한다.
@@ -60,7 +60,7 @@ class SessionManager:
             session = SessionResources(
                 session_id=session_id,
                 session_dir=session_dir,
-                clock=SessionClock(),
+                clock=SessionClock(start_paused=start_paused),
                 output_queue=Queue(maxsize=self._queue_maxsize),
             )
             self._active = session

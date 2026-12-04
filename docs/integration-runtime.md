@@ -4,6 +4,18 @@
 
 ## 실행
 
+Windows에서 탐색기로 프로젝트의 **Launch CLUE.vbs**를 열면
+`.venv312`의 `pythonw.exe`로 실행됩니다. 로그는 프로젝트 루트의
+`clue.log`에 UTF-8로 저장되고 2MB 단위로 회전하며 백업을 최대 3개 유지합니다.
+Python 실행 전 실패는 `clue-launch.log`에서 확인할 수 있습니다. 아래 PowerShell 명령은 콘솔에서 실행할 때 사용합니다.
+
+창이 열린 뒤 활성 모델을 순차 준비합니다. 준비 중에도 캡처 대상을
+선택할 수 있으며, 시작 요청이 들어오면 준비가 끝난 뒤 수집합니다.
+모델 로딩, 크기별 워밍업, 모듈 시작과 첫 프레임 기록은 로그의
+`*_ms` 항목에서 확인할 수 있습니다. 클릭과 첫 프레임 저장 또는
+오디오 수집 시작 사이의 시간은 같은 세션의 로그에 있는 `perf_s` 값의
+차이에 1,000을 곱해 계산합니다.
+
 PowerShell에서 프로젝트 루트의 Python 3.12 환경으로 실행합니다.
 
 ```powershell
@@ -14,7 +26,7 @@ PowerShell에서 프로젝트 루트의 Python 3.12 환경으로 실행합니다
 
 - `CLUE_FRAME_CLASSIFIER=cpu`: 팀의 실험용 연결 요소 휴리스틱 분류기를 사용합니다. Paddle GPU의 PP-DocLayout 모델보다 정확도가 낮으며, 화면 분류 품질은 강의 자료별 검증이 필요합니다.
 - `CLUE_ENABLE_AUDIO=0`: 기본 비디오 전용 모드입니다. 오디오 장치를 열지 않습니다.
-- `CLUE_ENABLE_AUDIO=1`: Faster-Whisper 오디오 수집을 함께 시작합니다. `CLUE_ASR_DEVICE=cpu`가 기본이며 `CLUE_ASR_MODEL` 기본값은 `large-v3-turbo`입니다. 첫 오디오 세션 시작 시 모델이 내려받아질 수 있습니다.
+- `CLUE_ENABLE_AUDIO=1`: Faster-Whisper 오디오 수집을 함께 시작합니다. `CLUE_ASR_DEVICE=cpu`가 기본이며 `CLUE_ASR_MODEL` 기본값은 `large-v3-turbo`입니다. 앱에서 모델을 처음 준비할 때 내려받아질 수 있습니다.
 - `CLUE_FAKE_LLM=1`: 외부 API 호출 없이 스트리밍 UI와 Q&A 흐름을 확인하는 테스트 답변을 사용합니다. 기본값입니다.
 - `CLUE_USE_KO_RERANKER=0`: Ko-Reranker를 끕니다. 켜면 CPU에서 실행하며, 첫 검색 시 모델 다운로드가 발생할 수 있습니다.
 

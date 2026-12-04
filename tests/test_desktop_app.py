@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import tempfile
 import unittest
 from inspect import signature
 from pathlib import Path
-from threading import Event
+from threading import Event, Timer
+from unittest.mock import patch
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEventLoop, QPoint, QRect, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from core import SessionManager
 from desktop_app.adapters import (
@@ -25,10 +27,11 @@ from desktop_app.adapters import (
 )
 from desktop_app.controller import DesktopController
 from desktop_app.controller import default_controller
-from desktop_app.main import load_project_environment
+from desktop_app.main import PrivateLogFormatter, load_project_environment
 from desktop_app.main_window import MainWindow
 from desktop_app.region_selector import RegionSelector
 from interface_spec.contracts import (
+    AnswerCancelled,
     AnswerDelta,
     AnswerResult,
     AudioProcessorAPI,
@@ -200,6 +203,55 @@ class DesktopControllerTests(unittest.TestCase):
         loop.exec()
         self.assertEqual(controller.state, SessionState.IDLE)
 
+    def test_start_queued_once_and_uses_latest_region_after_model_preparation(self) -> None:
+        controller, frame, _, _ = self.make_controller()
+        ready = Event()
+        controller._model_status = "pending"
+        controller._model_preparers = (lambda: ready.wait(3),)
+        first = CaptureRegion(0, 0, 10, 10)
+        latest = CaptureRegion(0, 0, 20, 20)
+        controller.request_start(first, "default")
+        controller.request_start(first, "default")
+        controller.set_capture_region(latest)
+        self.assertTrue(controller.start_requested)
+        self.assertIsNone(controller.session_manager.active_session)
+
+        loop = QEventLoop()
+        controller.state_changed.connect(
+            lambda state: loop.quit() if state == SessionState.RUNNING else None
+        )
+        ready.set()
+        QTimer.singleShot(3000, loop.quit)
+        loop.exec()
+        self.assertEqual(controller.state, SessionState.RUNNING)
+        self.assertEqual(frame.region, latest)
+        self.assertFalse(controller.start_requested)
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+
+    def test_shutdown_waits_for_model_preparation_and_discards_queued_start(self) -> None:
+        controller, frame, _, _ = self.make_controller()
+        entered, release = Event(), Event()
+
+        def prepare():
+            entered.set()
+            release.wait(3)
+
+        controller._model_status = "pending"
+        controller._model_preparers = (prepare,)
+        controller.request_start(CaptureRegion(0, 0, 10, 10), "default")
+        self.assertTrue(entered.wait(3))
+        timer = Timer(0.05, release.set)
+        timer.start()
+        try:
+            controller.shutdown()
+        finally:
+            timer.join()
+        self.app.processEvents()
+        self.assertTrue(release.is_set())
+        self.assertFalse(frame.running)
+        self.assertIsNone(controller.session_manager.active_session)
+
     def test_partial_initialization_failure_rolls_back_started_modules(self) -> None:
         class FailingAudio(MockAudioProcessor):
             def start(self, session_id, clock, output_queue, on_error) -> None:
@@ -354,7 +406,7 @@ class DesktopControllerTests(unittest.TestCase):
             AnswerResult(
                 request.session_id,
                 question_id,
-                "This slide shows a cache hierarchy.",
+                "This slide shows a cache hierarchy and a TLB.",
                 None,
                 (),
                 (),
@@ -364,10 +416,79 @@ class DesktopControllerTests(unittest.TestCase):
         )
         QTest.qWait(40)
         transcript = window.conversation.toPlainText()
-        self.assertIn("This slide shows a cache hierarchy.", transcript)
+        self.assertEqual(transcript.count("This slide shows a cache hierarchy and a TLB."), 1)
+        self.assertNotIn("hierarchy.", transcript)
         self.assertIsNone(window._awaiting_question_id)
         controller.stop_session()
         self.wait_operation(controller, "stop")
+
+    def test_cancelled_stream_cannot_modify_the_next_answer(self) -> None:
+        class StreamingContext(MockContextQA):
+            def ask_async(self, request) -> None:
+                self.requests.append(request)
+
+        controller, _, _, context = self.make_controller(context=StreamingContext())
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        controller.start_session(CaptureRegion(0, 0, 10, 10), "default")
+        self.wait_operation(controller, "start")
+        window.question_input.setText("First")
+        window._submit_question()
+        first = context.requests[-1]
+        window._cancel_answer()
+        self.assertEqual(context.cancelled_questions, [first.question_id])
+        controller._on_answer_event(AnswerCancelled(first.session_id, first.question_id, "", 1))
+
+        window.question_input.setText("Second")
+        window._submit_question()
+        second = context.requests[-1]
+        controller._on_answer_event(AnswerDelta(first.session_id, first.question_id, 1, "stale"))
+        controller._on_answer_event(AnswerDelta(second.session_id, second.question_id, 0, "fresh"))
+        self.assertEqual(window._answer_text, "fresh")
+        self.assertNotIn("stale", window.conversation.source_markdown)
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+
+    def test_file_log_formatter_keeps_traceback_and_redacts_secrets(self) -> None:
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-value-abcdefgh"}):
+            try:
+                raise ValueError("credential test-value-abcdefgh Bearer auth-value")
+            except ValueError:
+                import sys
+                record = logging.LogRecord(
+                    "clue", logging.ERROR, __file__, 1, "failure", (), sys.exc_info()
+                )
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-value-abcdefgh"}):
+            text = PrivateLogFormatter().format(record)
+        self.assertIn("Traceback", text)
+        self.assertIn("ValueError", text)
+        self.assertNotIn("test-value-abcdefgh", text)
+        self.assertNotIn("auth-value", text)
+
+    def test_tutorial_navigation_highlight_and_first_run_preference(self) -> None:
+        controller, *_ = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        with patch("desktop_app.main_window.QSettings") as settings_factory:
+            settings = settings_factory.return_value
+            settings.value.return_value = 0
+            window.show_first_run_tutorial()
+            panel = window._tutorial_panel
+            buttons = {button.text(): button for button in panel.findChildren(QPushButton)}
+            self.assertIs(window._tutorial_target, window.region_button_top)
+            buttons["다음"].click()
+            self.assertIs(window._tutorial_target, window.session_button)
+            window.resize(1000, 650)
+            buttons["이전"].click()
+            self.assertIs(window._tutorial_target, window.region_button_top)
+            buttons["건너뛰기"].click()
+            self.assertIsNone(window._tutorial_target)
+            settings.setValue.assert_called_once_with("tutorial/version", 1)
+            settings.value.return_value = 1
+            window.show_first_run_tutorial()
+            self.assertIsNone(window._tutorial_panel)
+            window._show_tutorial()
+            self.assertIsNotNone(window._tutorial_panel)
 
     def test_window_renders_markdown_and_normalizes_escaped_math(self) -> None:
         controller, *_ = self.make_controller()

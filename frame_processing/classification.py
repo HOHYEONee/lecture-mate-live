@@ -26,6 +26,13 @@ class UnrecoverableClassificationError(RuntimeError):
     """The current GPU session can no longer classify frames."""
 
 
+def _is_unrecoverable_cuda_error(exc: Exception) -> bool:
+    return any(message in str(exc).lower() for message in (
+        "illegal memory access", "device-side assert", "device is lost", "device lost",
+        "cudaerrorillegaladdress", "cudaerrorassert", "cuda error(700)", "cuda error(719)",
+    ))
+
+
 class PaddleLayoutDetector:
     """Local Paddle layout detector shared with the offline experiments."""
 
@@ -71,7 +78,12 @@ class PaddleLayoutDetector:
 class PlusLClassifier:
     def __init__(self) -> None:
         model_dir = Path(os.environ.get(MODEL_DIR_ENV) or DEFAULT_MODEL_DIR)
-        self._detector = PaddleLayoutDetector(SERVICE_LAYOUT_MODEL, model_dir, "gpu")
+        try:
+            self._detector = PaddleLayoutDetector(SERVICE_LAYOUT_MODEL, model_dir, "gpu")
+        except Exception as exc:
+            if _is_unrecoverable_cuda_error(exc):
+                raise UnrecoverableClassificationError(str(exc)) from exc
+            raise
         self._rules = LayoutRules()
 
     def warm_up(self, width: int, height: int) -> None:
@@ -81,10 +93,7 @@ class PlusLClassifier:
         try:
             boxes = self._detector.predict(bgr)
         except Exception as exc:
-            if any(message in str(exc).lower() for message in (
-                "illegal memory access", "device-side assert", "device is lost", "device lost",
-                "cudaerrorillegaladdress", "cudaerrorassert", "cuda error(700)", "cuda error(719)",
-            )):
+            if _is_unrecoverable_cuda_error(exc):
                 raise UnrecoverableClassificationError(str(exc)) from exc
             raise
         return layout_prediction(boxes, bgr.shape[1], bgr.shape[0], self._rules)[0]

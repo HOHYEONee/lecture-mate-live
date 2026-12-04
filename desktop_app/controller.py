@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from time import perf_counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
@@ -30,6 +32,8 @@ from interface_spec.contracts import (
 
 from .workers import FunctionWorker
 
+log = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class _QuestionDraft:
@@ -43,6 +47,7 @@ class DesktopController(QObject):
 
     state_changed = Signal(object)
     busy_changed = Signal(bool)
+    model_status_changed = Signal(str)
     error_raised = Signal(str)
     operation_completed = Signal(str)
     answer_event_received = Signal(object)
@@ -71,8 +76,16 @@ class DesktopController(QObject):
         self._started_modules: list[str] = []
         self._question_drafts: dict[str, _QuestionDraft] = {}
         self._active_question_id: str | None = None
+        self._model_preparers: tuple[Callable[[], None], ...] = ()
+        self._prepare_frame: Callable[[CaptureRegion], None] | None = None
+        self._preopen_audio: Callable[[], None] | None = None
+        self._close_preopened_audio: Callable[[], None] | None = None
+        self._model_status = "ready"
+        self._start_requested_at: float | None = None
+        self._closing = False
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self._pool.setExpiryTimeout(-1)
         self._module_error_received.connect(
             self._on_module_error, Qt.ConnectionType.QueuedConnection
         )
@@ -117,18 +130,116 @@ class DesktopController(QObject):
         self.busy_changed.emit(True)
         self._pool.start(worker)
 
-    def start_session(self, region: CaptureRegion, audio_device_id: str) -> str:
-        if self._state != SessionState.IDLE or self._pending_operation is not None:
+    @property
+    def start_requested(self) -> bool:
+        return self._start_requested_at is not None
+
+    def prepare_models(self, *, shown_at: float | None = None) -> None:
+        if self._closing or self._model_status not in ("pending", "failed"):
+            return
+        self._set_model_status("preparing")
+        worker = FunctionWorker("prepare_models", lambda: self._prepare_models(shown_at))
+        self._workers["prepare_models"] = worker
+        worker.signals.completed.connect(self._models_prepared, Qt.ConnectionType.QueuedConnection)
+        worker.signals.failed.connect(self._model_preparation_failed, Qt.ConnectionType.QueuedConnection)
+        self._pool.start(worker)
+
+    def _prepare_models(self, shown_at: float | None = None) -> None:
+        started = perf_counter()
+        for name, prepare in zip(("frame", "whisper"), self._model_preparers):
+            stage_started = perf_counter()
+            log.info("model %s preparation started", name)
+            prepare()
+            finished = perf_counter()
+            log.info("model %s preparation_ms=%.1f", name, (finished - stage_started) * 1000)
+            if shown_at is not None:
+                log.info("model %s window_to_ready_ms=%.1f", name, (finished - shown_at) * 1000)
+        log.info("model preparation_total_ms=%.1f", (perf_counter() - started) * 1000)
+        if self._preopen_audio is not None:
+            self._preopen_audio()
+
+    def _set_model_status(self, status: str) -> None:
+        self._model_status = status
+        self.model_status_changed.emit(status)
+
+    def request_start(self, region: CaptureRegion, audio_device_id: str) -> None:
+        if self._closing or self._state != SessionState.IDLE or self._pending_operation is not None:
             raise RuntimeError("session can only start while idle")
+        if self._model_status == "ready":
+            self.start_session(region, audio_device_id)
+        elif not self.start_requested:
+            self._region, self._audio_device_id = region, audio_device_id
+            self._start_requested_at = perf_counter()
+            self.prepare_models()
+            self.model_status_changed.emit(self._model_status)
+
+    @Slot(str, object)
+    def _models_prepared(self, operation: str, _result: object) -> None:
+        self._workers.pop(operation, None)
+        requested_at = self._start_requested_at
+        self._start_requested_at = None
+        self._set_model_status("ready")
+        if self._closing or requested_at is None or self._region is None:
+            return
+        log.info("recording wait_for_models_ms=%.1f", (perf_counter() - requested_at) * 1000)
+        try:
+            self._start_session(self._region, self._audio_device_id or "default", requested_at)
+        except Exception as exc:
+            log.exception("Queued recording could not start")
+            self.error_raised.emit(str(exc))
+
+    @Slot(str, str)
+    def _model_preparation_failed(self, operation: str, message: str) -> None:
+        self._workers.pop(operation, None)
+        self._start_requested_at = None
+        self._set_model_status("failed")
+        self.error_raised.emit(message)
+
+    @Slot()
+    def shutdown(self) -> None:
+        self._closing = True
+        self._start_requested_at = None
+        self._pool.start(FunctionWorker("shutdown", self._shutdown_resources))
+        self._pool.waitForDone()
+
+    def _shutdown_resources(self) -> None:
+        session = self.session_manager.active_session
+        if session is not None:
+            try:
+                self._rollback_start(session)
+            except Exception:
+                log.exception("Recording cleanup failed during application exit")
+        if self._close_preopened_audio is not None:
+            try:
+                self._close_preopened_audio()
+            except Exception:
+                log.exception("Preopened audio cleanup failed during application exit")
+
+    def start_session(self, region: CaptureRegion, audio_device_id: str) -> str:
+        return self._start_session(region, audio_device_id, perf_counter())
+
+    def _start_session(self, region: CaptureRegion, audio_device_id: str, requested_at: float) -> str:
+        if self._closing or self._state != SessionState.IDLE or self._pending_operation is not None:
+            raise RuntimeError("session can only start while idle")
+        log.info("recording requested perf_s=%.6f", requested_at)
         self._region = region
         self._audio_device_id = audio_device_id
-        session = self.session_manager.start_session()
+        session = self.session_manager.start_session(start_paused=self._prepare_frame is not None)
         self._session = session
+        log.info("recording session=%s request_to_session_ms=%.1f", session.session_id,
+                 (perf_counter() - requested_at) * 1000)
         self._started_modules = []
 
         def start_modules() -> None:
             callback = self._module_error_callback()
+            stage_started = perf_counter()
             try:
+                if self._prepare_frame is not None:
+                    self._prepare_frame(region)
+                    if self._model_status != "ready":
+                        self._prepare_models()
+                    log.info("recording model_check_ms=%.1f", (perf_counter() - stage_started) * 1000)
+                stage_started = perf_counter()
                 self.frame_processor.set_region(region)
                 self.audio_processor.set_device(audio_device_id)
                 # Start the event consumer before producers to avoid queue buildup.
@@ -140,7 +251,10 @@ class DesktopController(QObject):
                     self._module_answer_received.emit,
                     callback,
                 )
+                log.info("recording context_start_ms=%.1f", (perf_counter() - stage_started) * 1000)
+                stage_started = perf_counter()
                 self._started_modules.append("frame")
+                session.clock.resume()
                 self.frame_processor.start(
                     session.session_id,
                     str(session.session_dir),
@@ -148,10 +262,14 @@ class DesktopController(QObject):
                     session.output_queue,
                     callback,
                 )
+                log.info("recording frame_start_ms=%.1f", (perf_counter() - stage_started) * 1000)
+                stage_started = perf_counter()
                 self._started_modules.append("audio")
                 self.audio_processor.start(
                     session.session_id, session.clock, session.output_queue, callback
                 )
+                log.info("recording audio_start_ms=%.1f request_to_capture_workers_ms=%.1f",
+                         (perf_counter() - stage_started) * 1000, (perf_counter() - requested_at) * 1000)
             except Exception:
                 self._rollback_start(session)
                 raise
@@ -259,6 +377,9 @@ class DesktopController(QObject):
                 raise RuntimeError("capture shutdown failed: " + "; ".join(errors))
             self.context_qa.drain_and_stop()
             self.session_manager.finish_session(session.session_id)
+            log.info("recording session=%s stopped", session.session_id)
+            if self._preopen_audio is not None and not self._closing:
+                self._preopen_audio()
 
         self._schedule("stop", stop_and_drain, queue_after_current=True)
 
@@ -341,6 +462,7 @@ class DesktopController(QObject):
 
     @Slot(object)
     def _on_module_error(self, error: ModuleError) -> None:
+        log.warning("module=%s code=%s recoverable=%s", error.module.value, error.code, error.recoverable)
         self.error_raised.emit(f"{error.module.value} [{error.code}]: {error.message}")
 
     @Slot(object)
@@ -404,6 +526,12 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     fake_llm = os.environ.get("CLUE_FAKE_LLM", "1").strip().lower() not in {"0", "false", "no"}
     context = create_context_qa(fake_llm=fake_llm, rag="hybrid", reranker=reranker)
     controller = DesktopController(frame, audio, context, parent=parent)
+    controller._model_preparers = (frame.prepare_model, audio.prepare_model) if audio_enabled else (frame.prepare_model,)
+    controller._prepare_frame = frame.prepare_model
+    if audio_enabled:
+        controller._preopen_audio = audio.preopen_device
+        controller._close_preopened_audio = audio.close_preopened_device
+    controller._model_status = "pending"
     controller.window_capture_backend = capture_backend
     controller.audio_enabled = audio_enabled
     return controller

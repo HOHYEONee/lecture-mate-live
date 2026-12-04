@@ -13,10 +13,10 @@ from time import monotonic_ns
 class SessionClock:
     """생성 시점부터 흐르며, pause 중에는 값이 고정되는 스레드 안전 시계."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, start_paused: bool = False) -> None:
         self._lock = Lock()
         self._elapsed_ns = 0
-        self._running_since_ns: int | None = monotonic_ns()
+        self._running_since_ns: int | None = None if start_paused else monotonic_ns()
 
     def now_ms(self) -> int:
         """현재까지의 누적 활성 수집 시간(밀리초)을 반환한다."""

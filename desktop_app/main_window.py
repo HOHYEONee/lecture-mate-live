@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from time import perf_counter
 
-from PySide6.QtCore import QByteArray, QTimer, Qt, QSize, Slot
+from PySide6.QtCore import QByteArray, QSettings, QTimer, Qt, QSize, Slot
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextCursor
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -149,6 +150,8 @@ class MainWindow(QMainWindow):
         self._answer_render_end: int | None = None
         self._answer_status_range: tuple[int, int] | None = None
         self._conversation_markdown = ""
+        self._tutorial_panel: QWidget | None = None
+        self._tutorial_target: QWidget | None = None
         self._busy = False
         self._frame_preview_path: Path | None = None
         self._frame_pixmap = QPixmap()
@@ -291,6 +294,10 @@ class MainWindow(QMainWindow):
         self.collection_label = QLabel("준비됨 — 영역을 선택해 시작하세요")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         right_layout.addWidget(self.collection_label)
+        self.model_status_label = QLabel()
+        self.model_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.model_status_label.hide()
+        right_layout.addWidget(self.model_status_label)
         self.collection_label.setObjectName("collectionStatus")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.region_button_top = QPushButton()
@@ -364,6 +371,7 @@ class MainWindow(QMainWindow):
         self.question_input.returnPressed.connect(self._submit_question)
         controller.state_changed.connect(self._set_state)
         controller.busy_changed.connect(self._set_busy)
+        controller.model_status_changed.connect(self._show_model_status)
         controller.operation_completed.connect(self._on_operation_completed)
         controller.error_raised.connect(self._show_error)
         controller.answer_event_received.connect(self._handle_answer_event)
@@ -380,7 +388,7 @@ class MainWindow(QMainWindow):
         self._scroll_restore_timer.setSingleShot(True)
         self._scroll_restore_timer.timeout.connect(self._restore_conversation_scroll)
         self._stream_render_timer = QTimer(self)
-        self._stream_render_timer.setSingleShot(False)
+        self._stream_render_timer.setSingleShot(True)
         self._stream_render_timer.setInterval(80)
         self._stream_render_timer.timeout.connect(self._render_streaming_answer)
         self._set_state(controller.state)
@@ -439,7 +447,7 @@ class MainWindow(QMainWindow):
             self._show_error("수집을 시작하기 전에 강의 화면 영역을 선택하세요.")
             return
         try:
-            self.controller.start_session(self._region, "default")
+            self.controller.request_start(self._region, "default")
         except Exception as exc:
             self._show_error(str(exc))
 
@@ -543,16 +551,16 @@ class MainWindow(QMainWindow):
             self._conversation_markdown += event.text_delta
             self.conversation.source_markdown = self._conversation_markdown
             if not self._stream_render_timer.isActive():
-                self._render_streaming_answer()
                 self._stream_render_timer.start()
         elif isinstance(event, AnswerResult):
             self._stream_render_timer.stop()
-            if not self._answer_text:
-                self._append_text(event.answer)
-            else:
-                self._render_streaming_answer(final=True)
-            self._append_text("\n")
-            self._latest_answer = event.answer or self._answer_text
+            if self._answer_text:
+                self._conversation_markdown = self._conversation_markdown[:-len(self._answer_text)]
+            self._answer_text = event.answer
+            self._conversation_markdown += event.answer + "\n"
+            self.conversation.source_markdown = self._conversation_markdown
+            self._render_streaming_answer(final=True)
+            self._latest_answer = event.answer
             self.copy_button.setEnabled(bool(self._latest_answer))
             self._clear_answer_render_range()
             self._awaiting_question_id = None
@@ -588,6 +596,8 @@ class MainWindow(QMainWindow):
         self._scroll_restore_timer.start(35)
 
     def _insert_answer_status(self) -> None:
+        self._last_rendered_answer: tuple[str, bool] | None = None
+        self._stream_render_timer.setInterval(80)
         cursor = QTextCursor(self.conversation.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self._answer_render_start = cursor.position()
@@ -621,11 +631,15 @@ class MainWindow(QMainWindow):
         stream_text = self._normalize_markdown(self._answer_text)
         pending_math = None if final else self._unfinished_math_start(stream_text)
         complete_text = stream_text if pending_math is None else stream_text[:pending_math]
+        render_key = (complete_text, pending_math is not None)
+        if render_key == self._last_rendered_answer:
+            return
+        started = perf_counter()
         fragment = self._render_conversation(complete_text)
-        body = re.search(r"<body>(.*)</body>", fragment, re.S)
-        rendered_body = body.group(1) if body else complete_text
         if pending_math is not None:
-            rendered_body += '<p><span style="color:#9aa8b9"><i>수식 생성 중…</i></span></p>'
+            fragment = fragment.replace(
+                "</body>", '<p><span style="color:#9aa8b9"><i>수식 생성 중…</i></span></p></body>'
+            )
 
         scrollbar = self.conversation.verticalScrollBar()
         old_value = scrollbar.value()
@@ -633,10 +647,15 @@ class MainWindow(QMainWindow):
         cursor = QTextCursor(self.conversation.document())
         cursor.setPosition(start)
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.beginEditBlock()
         cursor.removeSelectedText()
-        cursor.insertHtml(rendered_body)
+        cursor.insertHtml(fragment)
+        cursor.endEditBlock()
         self._answer_render_end = cursor.position()
         self._answer_status_range = None
+        self._last_rendered_answer = render_key
+        render_ms = (perf_counter() - started) * 1000
+        self._stream_render_timer.setInterval(max(80, min(240, int(render_ms * 3))))
         scrollbar.setValue(scrollbar.maximum() if follow_output else min(old_value, scrollbar.maximum()))
 
     def _restore_conversation_scroll(self) -> None:
@@ -833,11 +852,100 @@ class MainWindow(QMainWindow):
     def _show_settings(self) -> None:
         audio = "켜짐" if bool(getattr(self.controller, "audio_enabled", False)) else "꺼짐"
         capture = "프로그램 창" if self._capture_window else "화면 영역"
-        QMessageBox.information(
-            self,
-            "CLUE 설정",
-            f"캡처 방식: {capture}\n오디오 입력: {audio}",
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("CLUE 설정")
+        dialog.setText(f"캡처 방식: {capture}\n오디오 입력: {audio}")
+        tutorial = dialog.addButton("사용 안내", QMessageBox.ButtonRole.HelpRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        if dialog.clickedButton() is tutorial:
+            self._show_tutorial()
+
+    def show_first_run_tutorial(self) -> None:
+        settings = QSettings("CLUE", "LectureMate")
+        if settings.value("tutorial/version", 0, int) == 0:
+            self._show_tutorial(remember=True)
+
+    def _show_tutorial(self, *, remember: bool = False) -> None:
+        if self._tutorial_panel is not None:
+            return
+        if self._chat_only:
+            self._toggle_chat_only()
+        steps = (
+            (self.region_button_top, "강의 화면 영역을 선택하세요. 옆 버튼으로 특정 창을 선택할 수도 있습니다."),
+            (self.session_button, "녹화를 시작하세요. 모델 준비 중 요청하면 준비가 끝난 뒤 시작합니다."),
+            (self.question_input, "녹화 중 질문을 입력하고 전송하세요."),
+            (self.stop_button, "강의가 끝나면 녹화를 종료하세요."),
         )
+        panel = QWidget(self)
+        panel.setObjectName("tutorialPanel")
+        self._tutorial_panel = panel
+        layout = QVBoxLayout(panel)
+        message = QLabel(panel)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        previous = QPushButton("이전", panel)
+        next_button = QPushButton("다음", panel)
+        skip = QPushButton("건너뛰기", panel)
+        controls.addWidget(previous)
+        controls.addWidget(next_button)
+        controls.addWidget(skip)
+
+        step = 0
+        original_style = ""
+
+        def clear_highlight() -> None:
+            if self._tutorial_target is not None:
+                self._tutorial_target.setStyleSheet(original_style)
+                self._tutorial_target = None
+
+        def show_step() -> None:
+            nonlocal original_style
+            clear_highlight()
+            target, description = steps[step]
+            self._tutorial_target = target
+            original_style = target.styleSheet()
+            target.setStyleSheet(original_style + "\nQWidget { border: 2px solid #1769dc; border-radius: 5px; }")
+            message.setText(description)
+            previous.setEnabled(step > 0)
+            next_button.setText("완료" if step == len(steps) - 1 else "다음")
+
+        def finish() -> None:
+            clear_highlight()
+            self._tutorial_panel = None
+            panel.hide()
+            panel.deleteLater()
+            if remember:
+                QSettings("CLUE", "LectureMate").setValue("tutorial/version", 1)
+
+        def advance(delta: int) -> None:
+            nonlocal step
+            step += delta
+            if step == len(steps):
+                finish()
+            else:
+                show_step()
+
+        previous.clicked.connect(lambda: advance(-1))
+        next_button.clicked.connect(lambda: advance(1))
+        skip.clicked.connect(finish)
+        self.centralWidget().layout().addWidget(panel)
+        show_step()
+        panel.show()
+
+    @Slot(str)
+    def _show_model_status(self, status: str) -> None:
+        if status == "preparing":
+            self.model_status_label.setText(
+                "모델 준비 중 · 완료되면 수집을 시작합니다"
+                if self.controller.start_requested else "모델 준비 중…"
+            )
+        elif status == "failed":
+            self.model_status_label.setText("모델 준비 실패 · 시작 버튼으로 다시 시도하세요")
+        self.model_status_label.setVisible(status in ("preparing", "failed"))
+        self._update_buttons()
 
     def _set_question_busy(self, busy: bool) -> None:
         self.question_input.setEnabled(not busy)
@@ -925,7 +1033,8 @@ class MainWindow(QMainWindow):
         else:
             self.session_button.setToolTip("Start session")
             self._set_icon_button(self.session_button, "play")
-            self.session_button.setEnabled(state == SessionState.IDLE and self._region is not None and not self._busy)
+            self.session_button.setEnabled(state == SessionState.IDLE and self._region is not None and not self._busy
+                                           and not self.controller.start_requested)
         self.stop_button.setEnabled(
             state in (SessionState.RUNNING, SessionState.PAUSING, SessionState.PAUSED, SessionState.ERROR)
             and not (self._busy and state != SessionState.PAUSING)

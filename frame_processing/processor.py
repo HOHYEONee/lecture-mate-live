@@ -6,7 +6,7 @@ import logging
 from math import isfinite
 from queue import Full, Queue
 from threading import Condition, Thread, current_thread, local
-from time import monotonic
+from time import monotonic, perf_counter
 from collections.abc import Callable
 
 from interface_spec.contracts import (
@@ -15,7 +15,9 @@ from interface_spec.contracts import (
 )
 
 from .capture import CaptureBackend, MSSCapture
-from .classification import FrameClassifier, PlusLClassifier, SERVICE_LAYOUT_MODEL
+from .classification import (
+    FrameClassifier, PlusLClassifier, SERVICE_LAYOUT_MODEL, UnrecoverableClassificationError,
+)
 from .comparison import DEFAULT_GROUP_THRESHOLD, DEFAULT_REPRESENTATIVE_THRESHOLD, SSIMComparator
 from .pipeline import FramePipeline, FrameProcessingError
 from .storage import JPEGFrameStore
@@ -57,6 +59,9 @@ class FrameProcessor(FrameProcessorAPI):
             self._comparator = SSIMComparator(group, comparison_max_side, representative_threshold=representative)
         self._backend = backend if backend is not None else MSSCapture()
         self._classifier_factory = classifier_factory or PlusLClassifier
+        self._classifier: FrameClassifier | None = None
+        self._warmed_size: tuple[int, int] | None = None
+        self._gpu_fault: UnrecoverableClassificationError | None = None
         self._interval = interval_s
         self._queue_timeout = queue_timeout_s
         self._jpeg_quality = jpeg_quality
@@ -105,7 +110,8 @@ class FrameProcessor(FrameProcessorAPI):
                 if any(store.frames_dir.iterdir()):
                     raise ValueError("start requires a fresh session; use pause/resume for the current session")
                 try:
-                    classifier = self._initialize_classifier(self._region)
+                    self.prepare_model(self._region)
+                    classifier = self._classifier
                 except Exception as exc:
                     raise FrameProcessingError("PROCESSING_FAILED",
                                                f"frame classifier initialization failed: {exc}") from exc
@@ -121,12 +127,35 @@ class FrameProcessor(FrameProcessorAPI):
             self._report(error, session_id, on_error)
             raise
 
-    def _initialize_classifier(self, region: CaptureRegion) -> FrameClassifier:
-        classifier = self._classifier_factory()
-        warm_up = getattr(classifier, "warm_up", None)
-        if callable(warm_up):
-            warm_up(region.width, region.height)
-        return classifier
+    def prepare_model(self, region: CaptureRegion | None = None) -> None:
+        with self._cv:
+            if self._pipeline is not None:
+                raise RuntimeError("stop the frame session before preparing its model")
+            if self._gpu_fault is not None:
+                raise RuntimeError("Frame GPU context failed. Restart the application.") from self._gpu_fault
+            classifier = self._classifier
+            if classifier is None:
+                started = perf_counter()
+                try:
+                    classifier = self._classifier_factory()
+                except UnrecoverableClassificationError as exc:
+                    self._gpu_fault = exc
+                    raise RuntimeError("Frame GPU context failed. Restart the application.") from exc
+                log.info("frame classifier_load_ms=%.1f", (perf_counter() - started) * 1000)
+            warm_up = getattr(classifier, "warm_up", None)
+            if region is not None and callable(warm_up):
+                size = (region.width, region.height)
+                if size != self._warmed_size:
+                    started = perf_counter()
+                    try:
+                        warm_up(*size)
+                    except UnrecoverableClassificationError as exc:
+                        self._gpu_fault = exc
+                        self._classifier = None
+                        raise RuntimeError("Frame GPU context failed. Restart the application.") from exc
+                    log.info("frame classifier_warmup_ms=%.1f", (perf_counter() - started) * 1000)
+                    self._warmed_size = size
+            self._classifier = classifier
 
     def pause(self) -> None:
         with self._cv:
@@ -261,6 +290,7 @@ class FrameProcessor(FrameProcessorAPI):
                 self._report_context.active = False
 
     def _worker(self) -> None:
+        first_frame = True
         while True:
             with self._cv:
                 while not self._closing and not self._running:
@@ -277,6 +307,10 @@ class FrameProcessor(FrameProcessorAPI):
             error = None
             try:
                 record = pipeline.periodic()
+                if first_frame:
+                    log.info("recording session=%s first_frame_saved_perf_s=%.6f first_frame_session_ms=%d",
+                             pipeline.session_id, perf_counter(), pipeline.clock.now_ms())
+                    first_frame = False
                 try:
                     self._queue.put(record, timeout=self._queue_timeout)
                 except Full:
@@ -291,6 +325,9 @@ class FrameProcessor(FrameProcessorAPI):
             finally:
                 with self._cv:
                     if error is not None:
+                        if isinstance(error.__cause__, UnrecoverableClassificationError):
+                            self._gpu_fault = error.__cause__
+                            self._classifier = None
                         self._set_fault(error)
                     self._periodic_busy = False
                     self._next_due += self._interval
