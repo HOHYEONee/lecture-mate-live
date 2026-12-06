@@ -40,6 +40,17 @@ _STOPWORDS = frozenset(
        "만들어", "만들어줘", "내줘", "비교", "다시", "앞부분", "저쪽", "배운", "배웠던", "배웠다고", "이미"}
 )
 _TYPE_PRIORITY = {FrameType.VISUAL: 0, FrameType.UNKNOWN: 1, FrameType.TEXT: 2}
+_OVERVIEW_FRAME_PRIORITY = {FrameType.TEXT: 0, FrameType.UNKNOWN: 1, FrameType.VISUAL: 2}
+OVERVIEW_BINS = 6
+OVERVIEW_TRANSCRIPT_CHARS = 16_000
+OVERVIEW_RUN_CHARS = 600
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewBin:
+    start_ms: int
+    end_ms: int
+    segments: tuple[TranscriptSegment, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +66,7 @@ class ContextSelection:
     notes: tuple[str, ...] = ()
     next_tag: int = 1
     rag_search_ms: int | None = None
+    overview_bins: tuple[OverviewBin, ...] = ()
 
     @property
     def frames(self) -> tuple[StoredFrame, ...]:
@@ -105,7 +117,16 @@ def select(
     t_star: int | None = None
 
     rag_search_ms: int | None = None
-    if question_type in RAG_TYPES:
+    overview_bins: tuple[OverviewBin, ...] = ()
+    if question_type == QuestionType.OVERVIEW:
+        recent_ids = {s.segment_id for s in recent_transcripts}
+        overview_bins = _overview_bins(store, until, recent_ids)
+        past_transcripts = tuple(s for b in overview_bins for s in b.segments)
+        past_frames = _overview_frames(store, until, budget)
+        notes.append(
+            f"overview_bins={len(overview_bins)}, chars={sum(len(s.text) for s in past_transcripts)}"
+        )
+    elif question_type in RAG_TYPES:
         started = time.monotonic_ns()
         hit = _past_hit(request.text, rag, until, notes)
         if rag is not None:
@@ -150,7 +171,62 @@ def select(
         notes=tuple(notes),
         next_tag=next_tag,
         rag_search_ms=rag_search_ms,
+        overview_bins=overview_bins,
     )
+
+
+def _bin_edges(until_ms: int, count: int) -> list[tuple[int, int]]:
+    return [(until_ms * i // count, until_ms * (i + 1) // count) for i in range(count)]
+
+
+def _overview_bins(store: ContextStore, until_ms: int, exclude: set[str]) -> tuple[OverviewBin, ...]:
+    segments = [s for s in store.transcripts_between(None, until_ms) if s.segment_id not in exclude]
+    total = sum(len(s.text) for s in segments)
+    bins = []
+    for lo, hi in _bin_edges(until_ms, OVERVIEW_BINS):
+        inside = tuple(s for s in segments if lo <= s.start_ms < hi)
+        if inside:
+            bins.append(OverviewBin(lo, hi, inside))
+    if total <= OVERVIEW_TRANSCRIPT_CHARS or not bins:
+        return tuple(bins)
+    budget = OVERVIEW_TRANSCRIPT_CHARS // len(bins)
+    return tuple(OverviewBin(b.start_ms, b.end_ms, _excerpt(b.segments, budget)) for b in bins)
+
+
+def _excerpt(segments: tuple[TranscriptSegment, ...], budget: int) -> tuple[TranscriptSegment, ...]:
+    size = sum(len(s.text) for s in segments)
+    if size <= budget:
+        return segments
+    run_chars = max(1, min(OVERVIEW_RUN_CHARS, budget // 2))
+    runs: list[list[TranscriptSegment]] = [[]]
+    for segment in segments:
+        if runs[-1] and sum(len(s.text) for s in runs[-1]) >= run_chars:
+            runs.append([])
+        runs[-1].append(segment)
+    lengths = [sum(len(s.text) for s in run) for run in runs]
+    for count in range(len(runs), 0, -1):
+        indices = sorted({round(i * (len(runs) - 1) / (count - 1)) for i in range(count)} if count > 1 else {0})
+        if sum(lengths[i] for i in indices) <= budget:
+            return tuple(s for i in indices for s in runs[i])
+    return ()
+
+
+def _overview_frames(store: ContextStore, until_ms: int, budget: int) -> tuple[StoredFrame, ...]:
+    if budget <= 0:
+        return ()
+    edges = _bin_edges(until_ms, OVERVIEW_BINS)
+    if len(edges) > budget:
+        edges = [edges[i * len(edges) // budget] for i in range(budget)]
+    picked = []
+    for lo, hi in edges:
+        window = store.representative_frames_between(lo - 1 if lo > 0 else None, hi - 1)
+        if not window:
+            continue
+        center = (lo + hi) // 2
+        picked.append(min(window, key=lambda f: (
+            _OVERVIEW_FRAME_PRIORITY.get(f.frame_type, 1), abs(f.first_timestamp_ms - center), f.first_timestamp_ms,
+        )))
+    return _chronological(picked)
 
 
 def _past_hit(

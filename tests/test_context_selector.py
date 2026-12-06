@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from queue import Queue
+from unittest import mock
 
 from context_qa import (
     ContextQAService,
@@ -16,6 +17,7 @@ from context_qa import (
     select,
 )
 from context_qa.llm import ImagePart, TextPart
+from context_qa.prompt import INSTRUCTIONS, OVERVIEW_RULE
 from context_qa.selector import _visual_around, content_tokens
 from interface_spec.contracts import (
     AnswerResult,
@@ -283,6 +285,56 @@ class SelectorTests(LectureFixture):
             self.store.add_answer(AnswerResult(SID, qid, f"답 {qid}", None, (), (), 10, 20))
         _, sel = self.pick("캐시 메모리가 뭐야?")
         self.assertEqual([p.question_id for p in sel.qa_history], ["a", "b"])
+
+
+class OverviewTests(LectureFixture):
+    def test_overview_covers_whole_lecture_without_rag(self) -> None:
+        request, sel = self.pick("오늘 강의 내용 총정리해줘")
+        self.assert_common(request, sel)
+        self.assertEqual(sel.question_type, QuestionType.OVERVIEW)
+        self.assertEqual(self.rag.searches, [])
+        self.assertIsNone(sel.rag_search_ms)
+        self.assertIsNone(sel.t_star_ms)
+        self.assertEqual(len(sel.overview_bins), 5)
+        self.assertEqual(sel.overview_bins[0].segments[0].segment_id, "t000")
+        self.assertEqual(sel.overview_bins[-1].segments[-1].segment_id, "t299")
+        self.assertEqual(len(sel.past_transcripts), 300)
+        self.assertTrue(sel.notes[0].startswith("overview_bins=5, chars="))
+        self.assertEqual(len(sel.past_frames), 6)
+        self.assertTrue(all(f.frame_type == FrameType.TEXT for f in sel.past_frames))
+        self.assertEqual(len(sel.recent_frames), 2)
+
+    def test_overview_excerpts_evenly_when_over_budget(self) -> None:
+        with mock.patch("context_qa.selector.OVERVIEW_TRANSCRIPT_CHARS", 1000):
+            request, sel = self.pick("강의 전체 요약해줘")
+        self.assert_common(request, sel)
+        self.assertEqual(len(sel.overview_bins), 5)
+        for b in sel.overview_bins:
+            self.assertTrue(b.segments)
+            self.assertLessEqual(sum(len(s.text) for s in b.segments), 200)
+            self.assertTrue(all(b.start_ms <= s.start_ms < b.end_ms for s in b.segments))
+            starts = [s.start_ms for s in b.segments]
+            self.assertEqual(starts, sorted(starts))
+        self.assertLess(len(sel.past_transcripts), 300)
+        self.assertEqual(sel.past_transcripts[0].segment_id, "t000")
+        self.assertEqual(sel.overview_bins[-1].segments[-1].segment_id, "t299")
+
+    def test_overview_prompt_has_binned_section_and_rule(self) -> None:
+        request, sel = self.pick("오늘 강의 내용 총정리해줘")
+        bundle = build_prompt(request, sel, self.session_dir)
+        texts = [p.text for p in bundle.request.parts if isinstance(p, TextPart)]
+        section = next(t for t in texts if t.startswith("## 강의 전체 전사 (구간별 발췌)"))
+        self.assertIn("[구간 1: 00:00~10:00]\n[00:00] 레지스터 할당 예시 0번", section)
+        self.assertIn("[구간 5: 40:00~50:00]", section)
+        self.assertFalse(any(t.startswith("## 관련 과거 전사") for t in texts))
+        self.assertEqual(len(bundle.segment_ids), 360)
+        self.assertTrue(bundle.request.instructions.startswith(INSTRUCTIONS))
+        self.assertTrue(bundle.request.instructions.endswith(OVERVIEW_RULE))
+
+    def test_non_overview_instructions_unchanged(self) -> None:
+        request, sel = self.pick("아까 설명한 스택 프레임이 뭐였지?")
+        bundle = build_prompt(request, sel, self.session_dir)
+        self.assertEqual(bundle.request.instructions, INSTRUCTIONS)
 
 
 class PromptLayoutTests(LectureFixture):

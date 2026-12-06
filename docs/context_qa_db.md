@@ -92,7 +92,7 @@ erDiagram
 | `submitted_ms` | INTEGER | 아니오 |  | 제출 시각. 이 시각 이후 자료는 답변에 쓰지 않음 |
 | `input_capture_seq` | INTEGER | 아니오 |  | 질문 시작 스냅샷의 `frame_history.capture_seq` |
 | `submit_capture_seq` | INTEGER | 아니오 |  | 제출 스냅샷의 `frame_history.capture_seq` |
-| `question_type` | TEXT | 예 |  | `current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `general` (자동 추가 열) |
+| `question_type` | TEXT | 예 |  | `current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `overview` / `general` (자동 추가 열) |
 
 ### `answers`
 

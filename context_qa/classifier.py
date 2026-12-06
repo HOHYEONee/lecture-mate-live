@@ -10,6 +10,7 @@ class QuestionType(StrEnum):
     PAST_VISUAL = "past_visual"
     DISPUTE_ANSWER = "dispute_answer"
     DISPUTE_LECTURE = "dispute_lecture"
+    OVERVIEW = "overview"
     GENERAL = "general"
 
 
@@ -126,7 +127,30 @@ LECTURE_DISPUTE_CUES = (
 )
 
 
+OVERVIEW_DIRECT = (
+    r"총\s*(?:정리|요약)",
+    r"전체\s*(?:적으로\s*)?(?:정리|요약)",
+)
+
+OVERVIEW_SCOPES = (
+    r"강의\s*전체",
+    r"전체\s*강의",
+    r"전체\s*내용",
+    r"내용\s*전체",
+    r"전체적으로",
+    r"오늘\s*강의",
+    r"이번\s*강의",
+    r"오늘\s*배운",
+    r"처음부터",
+    r"지금까지",
+)
+
+SUMMARY_REQUEST = r"(?:정리|요약)\s*(?:해|좀|부탁|하면)"
+
 _PAST = re.compile("|".join(PAST_PATTERNS))
+_OVERVIEW_DIRECT = re.compile("|".join(OVERVIEW_DIRECT))
+_OVERVIEW_SCOPE = re.compile("|".join(OVERVIEW_SCOPES))
+_SUMMARY_REQUEST = re.compile(SUMMARY_REQUEST)
 _STRONG_DEICTIC = re.compile(STRONG_DEICTIC)
 
 
@@ -147,6 +171,10 @@ def classify(text: str) -> QuestionType:
     visual = has(VISUAL_NOUNS)
     if visual and _STRONG_DEICTIC.search(normalized):
         return QuestionType.CURRENT_VISUAL
+    if _OVERVIEW_DIRECT.search(normalized) or (
+        _OVERVIEW_SCOPE.search(normalized) and _SUMMARY_REQUEST.search(normalized)
+    ):
+        return QuestionType.OVERVIEW
     if has(PAST_CUES) or _PAST.search(normalized):
         return QuestionType.PAST_VISUAL if visual else QuestionType.PAST
     if visual and has(DEICTIC_CUES):

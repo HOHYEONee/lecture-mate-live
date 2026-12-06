@@ -34,6 +34,12 @@ INSTRUCTIONS = """당신은 온라인 강의를 듣는 학생을 돕는 학습 �
 - 이번 질문이 이전 대화 N의 후속 질문이면 그 대화를 이어서 답합니다. 다른 주제의 이전 대화는 참고만 합니다.
 - 답변 맨 끝에 주제 번호를 <tag>N</tag> 형식으로 한 번만 붙입니다. 이전 대화의 후속이면 그 번호, 새 주제면 질문 아래에 안내된 새 번호를 씁니다."""
 
+OVERVIEW_RULE = """
+
+강의 전체 질문 규칙:
+- 강의 전체를 묻는 질문은 강의 처음부터 질문 시점까지 '강의 전체 전사'의 구간 순서대로 다룹니다.
+- 이전 대화의 정리를 근거로 삼지 않고, 강의 전사와 화면을 근거로 씁니다."""
+
 QA_SUMMARY_CHARS = 400
 
 
@@ -71,7 +77,14 @@ def build_prompt(
         parts.append(ImagePart(path))
         frame_ids.append(frame_id)
 
-    if selection.t_star_ms is not None and selection.past_transcripts:
+    if selection.overview_bins:
+        blocks = [
+            f"[구간 {i}: {format_ms(b.start_ms)}~{format_ms(b.end_ms)}]\n" + _transcript_lines(b.segments)
+            for i, b in enumerate(selection.overview_bins, 1)
+        ]
+        parts.append(TextPart("## 강의 전체 전사 (구간별 발췌)\n" + "\n\n".join(blocks)))
+        segment_ids.extend(s.segment_id for b in selection.overview_bins for s in b.segments)
+    elif selection.t_star_ms is not None and selection.past_transcripts:
         parts.append(
             TextPart(
                 f"## 관련 과거 전사 ({format_ms(selection.t_star_ms)} 전후)\n"
@@ -109,7 +122,10 @@ def build_prompt(
         )
     )
     return PromptBundle(
-        request=LLMRequest(instructions=INSTRUCTIONS, parts=tuple(parts)),
+        request=LLMRequest(
+            instructions=INSTRUCTIONS + OVERVIEW_RULE if selection.overview_bins else INSTRUCTIONS,
+            parts=tuple(parts),
+        ),
         frame_ids=tuple(frame_ids),
         segment_ids=tuple(dict.fromkeys(segment_ids)),
     )

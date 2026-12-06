@@ -51,7 +51,7 @@ qa.start(
 | `"none"` | 과거 검색 없음 |
 
 - 전사는 저장 후 별도 스레드(`context-qa-rag`)에서 인덱싱합니다. 큐 소비와 UI를 막지 않습니다.
-- 질문은 유형(`current_visual` / `past` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다.
+- 질문은 유형(`current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `overview` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다. "총정리", "강의 전체 요약"처럼 강의 전체를 묻는 `overview`는 검색 없이 강의 시작부터 질문 시각까지의 전사를 구간별로 보냅니다.
 
 ### 앱 연결 (`desktop_app`)
 

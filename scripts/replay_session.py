@@ -355,6 +355,12 @@ def replay_item(ctx: ReplayContext, item: ReplayItem, *, max_frames: int, recent
                    "snapshots": len(selection.snapshots)},
         "future_frames": future,
         "future_segments": future_segments,
+        "transcript_chars": sum(len(s.text) for s in selection.past_transcripts + selection.recent_transcripts),
+        "overview_bins": [
+            {"bin": f"{format_ms(b.start_ms)}~{format_ms(b.end_ms)}", "covered": _range(b.segments),
+             "segments": len(b.segments), "chars": sum(len(s.text) for s in b.segments)}
+            for b in selection.overview_bins
+        ],
         "prompt_chars": chars,
         "prompt_images": images,
         "original_input_tokens": item.original_input_tokens,
@@ -485,6 +491,9 @@ def to_markdown(report: dict) -> str:
         hit = r["top_hit"]
         lines.append(f"- top hit: {hit['range'] + ' ' + hit['text'] if hit else '-'}")
         lines.append(f"- notes: {', '.join(r['notes']) or '-'}")
+        lines.append(f"- 전사 글자: {r['transcript_chars']}")
+        for b in r["overview_bins"]:
+            lines.append(f"- 구간 {b['bin']}: 포함 {b['covered']}, {b['segments']}개, {b['chars']}자")
         if "llm" in r:
             lines.append("")
             lines.append("답변:")
