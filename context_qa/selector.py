@@ -13,7 +13,7 @@ from interface_spec.contracts import (
     TranscriptSegment,
 )
 
-from .classifier import PAST_CUES, QuestionType
+from .classifier import PAST_CUE_WORDS, PAST_CUES, QuestionType
 from .store import ContextStore, QAPair, StoredFrame
 
 MAX_TOTAL_FRAMES = 10
@@ -33,9 +33,11 @@ _PARTICLES = (
     "하고", "처럼", "보다", "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "란",
 )
 _STOPWORDS = frozenset(
-    {cue for cue in PAST_CUES if " " not in cue}
+    {cue for cue in PAST_CUES + PAST_CUE_WORDS if " " not in cue}
     | {"조금", "방금", "설명", "설명한", "설명했던", "설명하신", "말씀", "말씀하신", "교수님",
        "뭐였지", "뭐였더라", "뭐야", "뭐예요", "무엇", "무엇인가요", "어떤", "그거", "그게", "이거", "저거"}
+    | {"오늘", "강의", "이번", "내용", "정리", "총정리", "요약", "전체", "문제", "객관식", "주관식",
+       "만들어", "만들어줘", "내줘", "비교", "다시", "앞부분", "저쪽", "배운", "배웠던", "배웠다고", "이미"}
 )
 _TYPE_PRIORITY = {FrameType.VISUAL: 0, FrameType.UNKNOWN: 1, FrameType.TEXT: 2}
 

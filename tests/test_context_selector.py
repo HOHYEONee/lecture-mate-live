@@ -129,6 +129,13 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(content_tokens("아까 설명한 스택 프레임이 뭐였지?"), {"스택", "프레임"})
         self.assertIn("x19", content_tokens("X19는"))
 
+    def test_content_tokens_drop_request_and_scope_words(self) -> None:
+        self.assertEqual(
+            content_tokens("오늘 강의에서 협업 필터링 장단점 비교한 내용으로 객관식 문제 만들어 줘"),
+            {"협업", "필터링", "장단점", "비교한"},
+        )
+        self.assertEqual(content_tokens("저쪽 앞부분에서 배웠다고 한 내용 다시"), set())
+
 
 class SelectorTests(LectureFixture):
     def test_general_uses_latest_eight_frames(self) -> None:
@@ -204,6 +211,14 @@ class SelectorTests(LectureFixture):
         self.assertIsNone(sel.t_star_ms)
         self.assertEqual(sel.past_frames, ())
         self.assertEqual(sel.notes, ("rag_hit_unrelated: c1",))
+
+    def test_hit_sharing_only_stopwords_is_dropped(self) -> None:
+        hit = RAGSearchHit(SID, "c2", 100_000, 109_000, "오늘 강의 내용 정리는 다시 앞부분에서", ("t010",), 0.03)
+        text = "오늘 강의에서 스택 프레임 비교한 내용으로 객관식 문제 다시 만들어 줘"
+        request, sel = self.pick(text, rag=FixedRAG([hit]))
+        self.assertEqual(sel.question_type, QuestionType.PAST)
+        self.assertIsNone(sel.t_star_ms)
+        self.assertEqual(sel.notes, ("rag_hit_unrelated: c2",))
 
     def test_hit_after_submission_is_ignored(self) -> None:
         hit = RAGSearchHit(SID, "late", SUBMIT + 50_000, SUBMIT + 59_000, "스택 프레임 나중", ("late",), 0.03)
