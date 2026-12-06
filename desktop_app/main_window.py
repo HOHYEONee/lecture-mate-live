@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QInputDialog,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -39,6 +40,7 @@ from interface_spec.contracts import (
 
 from .controller import DesktopController
 from .region_selector import RegionSelector
+from .settings import save_openai_api_key
 
 
 class ConversationView(QTextBrowser):
@@ -374,6 +376,7 @@ class MainWindow(QMainWindow):
         controller.model_status_changed.connect(self._show_model_status)
         controller.operation_completed.connect(self._on_operation_completed)
         controller.error_raised.connect(self._show_error)
+        controller.runtime_notice.connect(self._show_runtime_notice)
         controller.answer_event_received.connect(self._handle_answer_event)
 
         self._display_timer = QTimer(self)
@@ -393,6 +396,8 @@ class MainWindow(QMainWindow):
         self._stream_render_timer.timeout.connect(self._render_streaming_answer)
         self._set_state(controller.state)
         self._update_buttons()
+        for message in controller.startup_notices:
+            self._show_runtime_notice(message)
 
     @Slot()
     def _choose_region(self) -> None:
@@ -499,6 +504,8 @@ class MainWindow(QMainWindow):
         text = self.question_input.text().strip()
         if not text or self._awaiting_question_id is not None:
             return
+        if self.controller.needs_openai_api_key and not self._edit_openai_api_key():
+            return
         try:
             if self._draft_id is None:
                 self._draft_id = self.controller.begin_question()
@@ -554,13 +561,14 @@ class MainWindow(QMainWindow):
                 self._stream_render_timer.start()
         elif isinstance(event, AnswerResult):
             self._stream_render_timer.stop()
+            answer = event.answer or self._answer_text
             if self._answer_text:
                 self._conversation_markdown = self._conversation_markdown[:-len(self._answer_text)]
-            self._answer_text = event.answer
-            self._conversation_markdown += event.answer + "\n"
+            self._answer_text = answer
+            self._conversation_markdown += answer + "\n"
             self.conversation.source_markdown = self._conversation_markdown
             self._render_streaming_answer(final=True)
-            self._latest_answer = event.answer
+            self._latest_answer = answer
             self.copy_button.setEnabled(bool(self._latest_answer))
             self._clear_answer_render_range()
             self._awaiting_question_id = None
@@ -852,21 +860,58 @@ class MainWindow(QMainWindow):
     def _show_settings(self) -> None:
         audio = "켜짐" if bool(getattr(self.controller, "audio_enabled", False)) else "꺼짐"
         capture = "프로그램 창" if self._capture_window else "화면 영역"
+        if self.controller.uses_real_qa:
+            qa = "API 키 필요" if self.controller.needs_openai_api_key else "실제 GPT 사용"
+        else:
+            qa = "테스트 답변"
         dialog = QMessageBox(self)
         dialog.setWindowTitle("CLUE 설정")
-        dialog.setText(f"캡처 방식: {capture}\n오디오 입력: {audio}")
-        tutorial = dialog.addButton("사용 안내", QMessageBox.ButtonRole.HelpRole)
+        dialog.setText(f"캡처 방식: {capture}\n오디오 입력: {audio}\n질의응답: {qa}")
+        key_button = dialog.addButton("OpenAI API 키 설정", QMessageBox.ButtonRole.ActionRole)
+        key_button.setEnabled(self._awaiting_question_id is None)
+        tutorial = dialog.addButton("사용법 보기", QMessageBox.ButtonRole.HelpRole)
         dialog.addButton(QMessageBox.StandardButton.Close)
         dialog.exec()
-        if dialog.clickedButton() is tutorial:
+        if dialog.clickedButton() is key_button:
+            self._edit_openai_api_key()
+        elif dialog.clickedButton() is tutorial:
             self._show_tutorial()
+
+    def _edit_openai_api_key(self) -> bool:
+        key, accepted = QInputDialog.getText(
+            self, "OpenAI API 키", "이 PC에서 사용할 API 키를 입력하세요.",
+            QLineEdit.EchoMode.Password,
+        )
+        if not accepted:
+            return False
+        try:
+            save_openai_api_key(key)
+        except (OSError, ValueError) as exc:
+            self._show_error(str(exc))
+            return False
+        self._show_runtime_notice("OpenAI API 키를 이 PC에 저장했습니다.")
+        return True
 
     def show_first_run_tutorial(self) -> None:
         settings = QSettings("CLUE", "LectureMate")
-        if settings.value("tutorial/version", 0, int) == 0:
-            self._show_tutorial(remember=True)
+        if settings.value("tutorial/version", 0, int) >= 2:
+            return
 
-    def _show_tutorial(self, *, remember: bool = False) -> None:
+        dialog = QMessageBox(self)
+        dialog.setObjectName("firstRunTutorialPrompt")
+        dialog.setWindowTitle("CLUE 사용 안내")
+        dialog.setText("CLUE 사용법을 볼까요?")
+        show_tutorial = dialog.addButton("사용법 보기", QMessageBox.ButtonRole.AcceptRole)
+        skip = dialog.addButton("건너뛰기", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(show_tutorial)
+        dialog.setEscapeButton(skip)
+
+        dialog.exec()
+        settings.setValue("tutorial/version", 2)
+        if dialog.clickedButton() is show_tutorial:
+            self._show_tutorial()
+
+    def _show_tutorial(self) -> None:
         if self._tutorial_panel is not None:
             return
         if self._chat_only:
@@ -917,8 +962,6 @@ class MainWindow(QMainWindow):
             self._tutorial_panel = None
             panel.hide()
             panel.deleteLater()
-            if remember:
-                QSettings("CLUE", "LectureMate").setValue("tutorial/version", 1)
 
         def advance(delta: int) -> None:
             nonlocal step
@@ -1096,6 +1139,11 @@ class MainWindow(QMainWindow):
         hours, remainder = divmod(seconds, 3600)
         minutes, seconds = divmod(remainder, 60)
         self.elapsed_label.setText(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+
+    @Slot(str)
+    def _show_runtime_notice(self, message: str) -> None:
+        self.statusBar().showMessage(message)
+        self._show_error(message)
 
     @Slot(str)
     def _show_error(self, message: str) -> None:

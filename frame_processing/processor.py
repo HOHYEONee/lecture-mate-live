@@ -138,6 +138,9 @@ class FrameProcessor(FrameProcessorAPI):
                 started = perf_counter()
                 try:
                     classifier = self._classifier_factory()
+                    prepare = getattr(classifier, "prepare", None)
+                    if callable(prepare):
+                        prepare()
                 except UnrecoverableClassificationError as exc:
                     self._gpu_fault = exc
                     raise RuntimeError("Frame GPU context failed. Restart the application.") from exc
@@ -309,7 +312,7 @@ class FrameProcessor(FrameProcessorAPI):
                 record = pipeline.periodic()
                 if first_frame:
                     log.info("recording session=%s first_frame_saved_perf_s=%.6f first_frame_session_ms=%d",
-                             pipeline.session_id, perf_counter(), pipeline.clock.now_ms())
+                             pipeline.session_id, perf_counter(), record.timestamp_ms)
                     first_frame = False
                 try:
                     self._queue.put(record, timeout=self._queue_timeout)

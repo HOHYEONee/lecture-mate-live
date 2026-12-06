@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -31,21 +32,35 @@ class PrivateLogFormatter(logging.Formatter):
 def main() -> int:
     started = perf_counter()
     root = Path(__file__).resolve().parents[1]
+    load_project_environment(root)
+    cache = root / ".cache"
+    os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(cache / "paddlex"))
+    os.environ.setdefault("HF_HOME", str(cache / "huggingface"))
+    if "--diagnose" in sys.argv[1:]:
+        from .runtime import diagnostics
+
+        print(json.dumps(diagnostics(), indent=2, ensure_ascii=True))
+        return 0
+
     handler = RotatingFileHandler(root / "clue.log", maxBytes=2_000_000, backupCount=3,
                                   encoding="utf-8")
-    handler.setFormatter(PrivateLogFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    formatter = PrivateLogFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    handler.setFormatter(formatter)
+    logging.basicConfig(level=logging.INFO, handlers=[console, handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     log = logging.getLogger(__name__)
     log.info("application startup")
     try:
-        from PySide6.QtCore import QTimer
+        from PySide6.QtCore import QThreadPool, QTimer
         from PySide6.QtWidgets import QApplication
         from .controller import production_controller
         from .main_window import MainWindow
+        from .runtime import hardware_inventory
+        from .workers import FunctionWorker
 
-        load_project_environment(root)
         app = QApplication(sys.argv)
         controller = production_controller()
         app.aboutToQuit.connect(controller.shutdown)
@@ -59,6 +74,21 @@ def main() -> int:
 
         QTimer.singleShot(0, prepare_after_show)
         QTimer.singleShot(0, window.show_first_run_tutorial)
+
+        def report_hardware() -> None:
+            inventory = hardware_inventory()
+            for gpu in inventory["nvidia"]:
+                memory = (
+                    f" · VRAM 여유 {gpu['free_mib']}/{gpu['total_mib']} MiB"
+                    if gpu["free_mib"] is not None and gpu["total_mib"] is not None else ""
+                )
+                controller.runtime_notice.emit(f"{gpu['name']} · 드라이버 {gpu['driver']}{memory}")
+            if not inventory["nvidia"]:
+                adapters = ", ".join(adapter["Name"] for adapter in inventory["adapters"] if adapter.get("Name"))
+                controller.runtime_notice.emit(f"{adapters or '그래픽 장치 정보 없음'} · 모델 준비 중 CUDA 호환성을 확인합니다.")
+
+        hardware_worker = FunctionWorker("hardware", report_hardware)
+        QThreadPool.globalInstance().start(hardware_worker)
         result = app.exec()
         log.info("application stopped exit_code=%d", result)
         return result

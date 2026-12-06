@@ -53,6 +53,7 @@ class AudioProcessor:
         self.failed_chunks = deque()
         self.undelivered_events = deque()
         self.errors = []
+        self.start_failure_stage = None
 
 
     # [외부 호출] 앱에서 받은 출력 장치 ID를 저장하며 실행 중에는 변경을 막는다.
@@ -118,6 +119,7 @@ class AudioProcessor:
             self._session_id, self._clock = session_id, clock
             self._output, self._on_error = output_queue, on_error
             self.errors = []
+            self.start_failure_stage = None
             self._jobs = Queue()
             # [다른 파일] processor.AudioProcessor.start → chunks.Chunker(): Chunker 객체·설정 준비.
             self._chunker = Chunker(self._period, self._overlap)
@@ -125,12 +127,14 @@ class AudioProcessor:
             self._assembler = TranscriptAssembler(session_id, holdback_ms=self._boundary_holdback_ms)
             self._context_text = ""
             self._first_transcript = True
+            stage = "model"
             try:
                 if hasattr(self._transcriber, "reset_context"):
                     # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.reset_context: 이전 전사 문맥 초기화.
                     self._transcriber.reset_context()
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.prepare: 음성 인식 모델 준비.
                 self.prepare_model()
+                stage = "capture"
                 started = perf_counter()
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.WasapiLoopbackSource.prepare: 루프백 장치·스트림 준비.
                 reused = isinstance(self._source, WasapiLoopbackSource) and self._source.start_preopened(
@@ -146,6 +150,7 @@ class AudioProcessor:
                 logging.getLogger(__name__).info("audio session=%s capture_started_perf_s=%.6f",
                                                  session_id, self._capture_started_at)
             except Exception as exc:
+                self.start_failure_stage = stage
                 # [같은 파일] AudioProcessor.start → AudioProcessor._report: 오류 기록 및 앱에 통보.
                 self._report("AUDIO_START_FAILED", exc)
                 try:

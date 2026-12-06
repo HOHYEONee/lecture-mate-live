@@ -8,14 +8,14 @@ import unittest
 from inspect import signature
 from pathlib import Path
 from threading import Event, Timer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEventLoop, QPoint, QRect, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from core import SessionManager
 from desktop_app.adapters import (
@@ -114,6 +114,36 @@ class DesktopControllerTests(unittest.TestCase):
             actual = getattr(type(controller), name)
             self.assertEqual(list(signature(expected).parameters), list(signature(actual).parameters))
             self.assertEqual(signature(expected).return_annotation, signature(actual).return_annotation)
+
+    def test_automatic_audio_prepares_cpu_after_gpu_failure_and_reuses_it(self) -> None:
+        controller, *_ = self.make_controller()
+        gpu = Mock()
+        gpu.prepare_model.side_effect = RuntimeError("GPU unavailable")
+        cpu = Mock()
+        options = Mock(return_value=iter(((gpu, "GPU"), (cpu, "CPU"))))
+        controller._automatic_audio_options = options
+        controller._model_preparers = (controller._prepare_automatic_audio,)
+        controller._preopen_audio = controller._reopen_automatic_audio
+        controller._close_preopened_audio = controller._close_automatic_audio
+
+        controller._prepare_models()
+        region = CaptureRegion(0, 0, 640, 480)
+        for _ in range(2):
+            controller.start_session(region, "default")
+            self.wait_operation(controller, "start")
+            self.assertEqual(controller.state, SessionState.RUNNING)
+            self.assertIs(controller.audio_processor, cpu)
+            controller.stop_session()
+            self.wait_operation(controller, "stop")
+            self.assertEqual(controller.state, SessionState.IDLE)
+
+        controller.shutdown()
+        options.assert_called_once_with()
+        gpu.start.assert_not_called()
+        cpu.prepare_model.assert_called_once_with()
+        self.assertEqual(cpu.start.call_count, 2)
+        self.assertEqual(cpu.preopen_device.call_count, 3)
+        cpu.close_preopened_device.assert_called_once_with()
 
     def test_session_start_propagates_one_shared_resource_set(self) -> None:
         controller, frame, audio, context = self.make_controller()
@@ -469,10 +499,17 @@ class DesktopControllerTests(unittest.TestCase):
         controller, *_ = self.make_controller()
         window = MainWindow(controller)
         self.addCleanup(window.close)
+        window.show()
         with patch("desktop_app.main_window.QSettings") as settings_factory:
             settings = settings_factory.return_value
-            settings.value.return_value = 0
+            settings.value.return_value = 1
+
+            def accept_prompt():
+                window.findChild(QMessageBox, "firstRunTutorialPrompt").defaultButton().click()
+
+            QTimer.singleShot(0, accept_prompt)
             window.show_first_run_tutorial()
+            settings.setValue.assert_called_once_with("tutorial/version", 2)
             panel = window._tutorial_panel
             buttons = {button.text(): button for button in panel.findChildren(QPushButton)}
             self.assertIs(window._tutorial_target, window.region_button_top)
@@ -483,12 +520,28 @@ class DesktopControllerTests(unittest.TestCase):
             self.assertIs(window._tutorial_target, window.region_button_top)
             buttons["건너뛰기"].click()
             self.assertIsNone(window._tutorial_target)
-            settings.setValue.assert_called_once_with("tutorial/version", 1)
-            settings.value.return_value = 1
+            settings.value.return_value = 2
             window.show_first_run_tutorial()
             self.assertIsNone(window._tutorial_panel)
             window._show_tutorial()
             self.assertIsNotNone(window._tutorial_panel)
+
+    def test_first_run_tutorial_can_be_declined(self) -> None:
+        controller, *_ = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        window.show()
+        with patch("desktop_app.main_window.QSettings") as settings_factory:
+            settings = settings_factory.return_value
+            settings.value.return_value = 0
+
+            def decline_prompt():
+                window.findChild(QMessageBox, "firstRunTutorialPrompt").escapeButton().click()
+
+            QTimer.singleShot(0, decline_prompt)
+            window.show_first_run_tutorial()
+            self.assertIsNone(window._tutorial_panel)
+            settings.setValue.assert_called_once_with("tutorial/version", 2)
 
     def test_window_renders_markdown_and_normalizes_escaped_math(self) -> None:
         controller, *_ = self.make_controller()

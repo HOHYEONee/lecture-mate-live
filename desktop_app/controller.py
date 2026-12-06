@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-import logging
-from time import perf_counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from importlib.util import find_spec
+from itertools import chain
+import logging
+import os
+from time import perf_counter
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QThreadPool, Qt, Signal, Slot
@@ -32,6 +36,10 @@ from interface_spec.contracts import (
 
 from .workers import FunctionWorker
 
+if TYPE_CHECKING:
+    from audio_processing import AudioProcessor
+
+
 log = logging.getLogger(__name__)
 
 
@@ -49,6 +57,7 @@ class DesktopController(QObject):
     busy_changed = Signal(bool)
     model_status_changed = Signal(str)
     error_raised = Signal(str)
+    runtime_notice = Signal(str)
     operation_completed = Signal(str)
     answer_event_received = Signal(object)
     _module_answer_received = Signal(object)
@@ -71,11 +80,16 @@ class DesktopController(QObject):
         self._state = SessionState.IDLE
         self._region: CaptureRegion | None = None
         self._audio_device_id: str | None = None
+        self._automatic_audio_options: Callable[[], Iterator[tuple[AudioProcessor, str]]] | None = None
+        self.startup_notices: tuple[str, ...] = ()
+        self.uses_real_qa = False
         self._pending_operation: str | None = None
         self._workers: dict[str, FunctionWorker] = {}
         self._started_modules: list[str] = []
         self._question_drafts: dict[str, _QuestionDraft] = {}
         self._active_question_id: str | None = None
+        self._prepared_audio: tuple[AudioProcessor, str] | None = None
+        self._remaining_audio_options: Iterator[tuple[AudioProcessor, str]] | None = None
         self._model_preparers: tuple[Callable[[], None], ...] = ()
         self._prepare_frame: Callable[[CaptureRegion], None] | None = None
         self._preopen_audio: Callable[[], None] | None = None
@@ -100,6 +114,10 @@ class DesktopController(QObject):
     @property
     def session(self) -> SessionResources | None:
         return self._session
+
+    @property
+    def needs_openai_api_key(self) -> bool:
+        return self.uses_real_qa and not os.environ.get("OPENAI_API_KEY", "").strip()
 
     def _set_state(self, state: SessionState) -> None:
         if state != self._state:
@@ -157,6 +175,27 @@ class DesktopController(QObject):
         log.info("model preparation_total_ms=%.1f", (perf_counter() - started) * 1000)
         if self._preopen_audio is not None:
             self._preopen_audio()
+
+    def _prepare_automatic_audio(self) -> None:
+        if self._prepared_audio is None:
+            self._remaining_audio_options = self._automatic_audio_options()
+            for processor, description in self._remaining_audio_options:
+                try:
+                    processor.prepare_model()
+                except Exception as exc:
+                    log.warning("%s model preparation failed: %s", description, exc)
+                    self.runtime_notice.emit(f"{description} 모델 준비 실패 · {exc}")
+                    continue
+                self._prepared_audio = processor, description
+                break
+
+    def _reopen_automatic_audio(self) -> None:
+        if self._prepared_audio is not None:
+            self._prepared_audio[0].preopen_device()
+
+    def _close_automatic_audio(self) -> None:
+        if self._prepared_audio is not None:
+            self._prepared_audio[0].close_preopened_device()
 
     def _set_model_status(self, status: str) -> None:
         self._model_status = status
@@ -241,7 +280,8 @@ class DesktopController(QObject):
                     log.info("recording model_check_ms=%.1f", (perf_counter() - stage_started) * 1000)
                 stage_started = perf_counter()
                 self.frame_processor.set_region(region)
-                self.audio_processor.set_device(audio_device_id)
+                if self._automatic_audio_options is None:
+                    self.audio_processor.set_device(audio_device_id)
                 # Start the event consumer before producers to avoid queue buildup.
                 self._started_modules.append("context")
                 self.context_qa.start(
@@ -265,9 +305,7 @@ class DesktopController(QObject):
                 log.info("recording frame_start_ms=%.1f", (perf_counter() - stage_started) * 1000)
                 stage_started = perf_counter()
                 self._started_modules.append("audio")
-                self.audio_processor.start(
-                    session.session_id, session.clock, session.output_queue, callback
-                )
+                self._start_audio(session, audio_device_id, callback)
                 log.info("recording audio_start_ms=%.1f request_to_capture_workers_ms=%.1f",
                          (perf_counter() - stage_started) * 1000, (perf_counter() - requested_at) * 1000)
             except Exception:
@@ -276,6 +314,45 @@ class DesktopController(QObject):
 
         self._schedule("start", start_modules)
         return session.session_id
+
+    def _start_audio(self, session: SessionResources, device_id: str, callback: ErrorCallback) -> None:
+        args = (session.session_id, session.clock, session.output_queue, callback)
+        if self._automatic_audio_options is None:
+            self.audio_processor.start(*args)
+            return
+
+        from .disabled import DisabledAudioProcessor
+
+        prepared = self._prepared_audio
+        options = self._remaining_audio_options
+        self._prepared_audio = None
+        self._remaining_audio_options = None
+        if options is None:
+            options = self._automatic_audio_options()
+
+        for processor, description in chain(() if prepared is None else (prepared,), options):
+            self.audio_processor = processor
+            processor.set_device(device_id)
+            try:
+                processor.start(*args)
+            except Exception as exc:
+                processor.stop()
+                if any(error.code == "AUDIO_CLOSE_FAILED" for error in processor.errors):
+                    raise
+                log.warning("%s 시작 실패: %s", description, exc)
+                self.runtime_notice.emit(f"{description} 시작 실패 · {exc}")
+                if processor.start_failure_stage == "capture":
+                    break
+            else:
+                self._prepared_audio = processor, description
+                self._remaining_audio_options = options
+                self.runtime_notice.emit(description)
+                return
+
+        self.audio_processor = DisabledAudioProcessor()
+        self.audio_processor.set_device(device_id)
+        self.audio_processor.start(*args)
+        self.runtime_notice.emit("음성 입력을 사용할 수 없어 화면 기반 질의응답으로 진행합니다.")
 
     def _rollback_start(self, session: SessionResources) -> None:
         errors: list[str] = []
@@ -464,6 +541,8 @@ class DesktopController(QObject):
     def _on_module_error(self, error: ModuleError) -> None:
         log.warning("module=%s code=%s recoverable=%s", error.module.value, error.code, error.recoverable)
         self.error_raised.emit(f"{error.module.value} [{error.code}]: {error.message}")
+        if error.code == "ASR_BACKLOG":
+            self.runtime_notice.emit("전사 속도가 수집을 따라가지 못해 음성 수집이 중단됐습니다. 화면 기반 질의응답은 계속 가능합니다.")
 
     @Slot(object)
     def _on_answer_event(self, event: AnswerEvent) -> None:
@@ -482,37 +561,42 @@ def default_controller(parent: QObject | None = None) -> DesktopController:
 
 
 def production_controller(parent: QObject | None = None) -> DesktopController:
-    """Compose the implemented modules while keeping heavy models lazy and CPU-safe."""
-    import os
-
+    """Compose the implemented modules while keeping heavy models lazy."""
     from context_qa import create_context_qa
     from frame_processing import FrameProcessor
     from frame_processing.capture import WindowsWindowCapture
     from .disabled import DisabledAudioProcessor
+    from .runtime import AutoFrameClassifier, CPU_WHISPER, GPU_WHISPER, automatic_audio_options
 
-    classifier_mode = os.environ.get("CLUE_FRAME_CLASSIFIER", "cpu").strip().lower()
+    classifier_mode = os.environ.get("CLUE_FRAME_CLASSIFIER", "auto").strip().lower()
     capture_backend = WindowsWindowCapture()
     if classifier_mode == "cpu":
-        # This existing component is an experimental, lower-accuracy offline fallback.
         from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
-        frame = FrameProcessor(classifier_factory=LayoutHeuristicClassifier, backend=capture_backend)
-    elif classifier_mode == "gpu":
-        frame = FrameProcessor(backend=capture_backend)
+        classifier_factory = LayoutHeuristicClassifier
+    elif classifier_mode in {"auto", "gpu"}:
+        def classifier_factory():
+            return AutoFrameClassifier(controller.runtime_notice.emit, require_gpu=classifier_mode == "gpu")
     else:
-        raise ValueError("CLUE_FRAME_CLASSIFIER must be 'cpu' or 'gpu'")
+        raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
+    frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend)
 
-    audio_enabled = os.environ.get("CLUE_ENABLE_AUDIO", "0").strip().lower() in {"1", "true", "yes"}
-    if audio_enabled:
+    audio_enabled = os.environ.get("CLUE_ENABLE_AUDIO", "1").strip().lower() in {"1", "true", "yes"}
+    audio_device = os.environ.get("CLUE_ASR_DEVICE", "auto").strip().lower()
+    audio_model = os.environ.get("CLUE_ASR_MODEL") or (CPU_WHISPER if audio_device == "cpu" else GPU_WHISPER)
+    if audio_enabled and audio_device not in {"cpu", "cuda", "auto"}:
+        raise ValueError("CLUE_ASR_DEVICE must be 'cpu', 'cuda', or 'auto'")
+    if audio_enabled and audio_device != "auto":
         from audio_processing import AudioProcessor
         from audio_processing.backends import FasterWhisperTranscriber
+        from .runtime import local_whisper_model
 
-        audio_device = os.environ.get("CLUE_ASR_DEVICE", "cpu").strip().lower()
-        if audio_device not in {"cpu", "cuda", "auto"}:
-            raise ValueError("CLUE_ASR_DEVICE must be 'cpu', 'cuda', or 'auto'")
+        try:
+            model = str(local_whisper_model(audio_model))
+        except FileNotFoundError:
+            model = audio_model
         transcriber = FasterWhisperTranscriber(
-            model=os.environ.get("CLUE_ASR_MODEL", "large-v3-turbo"),
-            device=audio_device,
+            model=model, device=audio_device, project_cuda_only=True,
         )
         audio = AudioProcessor(transcriber=transcriber)
     else:
@@ -523,15 +607,36 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
         from rag.reranker import KoReranker
 
         reranker = KoReranker(device=os.environ.get("CLUE_RERANKER_DEVICE", "cpu"))
-    fake_llm = os.environ.get("CLUE_FAKE_LLM", "1").strip().lower() not in {"0", "false", "no"}
-    context = create_context_qa(fake_llm=fake_llm, rag="hybrid", reranker=reranker)
+    key_configured = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    fake_llm = os.environ.get("CLUE_FAKE_LLM", "0").strip().lower() in {"1", "true", "yes"}
+    embedder = None
+    if find_spec("sentence_transformers") is not None:
+        from rag.embeddings import DEFAULT_EMBEDDING_REVISION, SentenceTransformerEmbedder
+
+        embedder = SentenceTransformerEmbedder(local_files_only=True, revision=DEFAULT_EMBEDDING_REVISION)
+    context = create_context_qa(fake_llm=fake_llm, rag="hybrid", reranker=reranker, embedder=embedder)
     controller = DesktopController(frame, audio, context, parent=parent)
-    controller._model_preparers = (frame.prepare_model, audio.prepare_model) if audio_enabled else (frame.prepare_model,)
+    controller._model_preparers = (frame.prepare_model,)
     controller._prepare_frame = frame.prepare_model
-    if audio_enabled:
+    controller._model_status = "pending"
+    controller.uses_real_qa = not fake_llm
+    if audio_enabled and audio_device == "auto":
+        controller._automatic_audio_options = lambda: automatic_audio_options(
+            audio_model, controller.runtime_notice.emit,
+        )
+        controller._model_preparers += (controller._prepare_automatic_audio,)
+        controller._preopen_audio = controller._reopen_automatic_audio
+        controller._close_preopened_audio = controller._close_automatic_audio
+    elif audio_enabled:
+        controller._model_preparers += (audio.prepare_model,)
         controller._preopen_audio = audio.preopen_device
         controller._close_preopened_audio = audio.close_preopened_device
-    controller._model_status = "pending"
+    if fake_llm:
+        controller.startup_notices = ("개발용 테스트 답변 모드입니다.",)
+    elif not key_configured:
+        controller.startup_notices = ("실제 질의응답을 사용하려면 설정에서 OpenAI API 키를 입력하세요.",)
+    if not audio_enabled:
+        controller.startup_notices += ("음성 수집이 꺼져 있습니다. 화면 기반 질의응답을 사용할 수 있습니다.",)
     controller.window_capture_backend = capture_backend
     controller.audio_enabled = audio_enabled
     return controller
