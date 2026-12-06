@@ -31,6 +31,7 @@ from interface_spec.contracts import (
 DB_FILES = ("metadata.db", "metadata.db-wal", "metadata.db-shm")
 INPUT_LEAD_MS = 3000
 HIT_PREVIEW_CHARS = 80
+WARMUP_QUERY = "강의 내용 예열 검색"
 FAKE_WARNING = "[경고] 임베딩 모델을 쓸 수 없어 FakeEmbedder로 전사를 다시 색인했습니다. 실제 앱과 검색 결과가 다릅니다."
 
 
@@ -236,12 +237,20 @@ def make_rag(store: ContextStore, session_id: str, embedder_factory: Callable[[]
             index.index_transcript(segment)
         index.flush_pending()
         notes.append("fake_embedder_reindexed")
+        notes.append(f"warmup_ms: {warm_up(index)}")
         return index, notes
     chunks = store.load_chunks()
     index = HybridRAGIndex(embedder=embedder, reranker=reranker)
     index.start(session_id, chunks)
     notes.append(f"restored_chunks: {len(chunks)} model={getattr(embedder, 'model_name', '?')}")
+    notes.append(f"warmup_ms: {warm_up(index)}")
     return index, notes
+
+
+def warm_up(index) -> int:
+    started = time.monotonic_ns()
+    index.search(WARMUP_QUERY, top_k=1)
+    return (time.monotonic_ns() - started) // 1_000_000
 
 
 def _range(segments) -> str | None:
@@ -438,6 +447,7 @@ def to_markdown(report: dict) -> str:
         f"- 세션: {report['session_dir']}",
         f"- 생성: {report['created']}, max_frames={report['max_frames']}, recent_window_ms={report['recent_window_ms']}",
         f"- RAG: {', '.join(report['notes']) or '-'}",
+        "- 검색ms는 모델 로딩을 뺀 값입니다(질문 전에 예열 검색 1회, 그 시간은 warmup_ms).",
     ]
     if "fake_embedder_reindexed" in report["notes"]:
         lines.append(f"- {FAKE_WARNING}")
