@@ -58,7 +58,7 @@ class EnvTests(unittest.TestCase):
 
         def create(**kwargs):
             responses.kwargs = kwargs
-            return iter(())
+            return iter((SimpleNamespace(type="response.completed"),))
 
         fake = SimpleNamespace(responses=SimpleNamespace(create=create))
         env = {"CLUE_IMAGE_DETAIL": "low", "CLUE_MAX_OUTPUT_TOKENS": "800"}

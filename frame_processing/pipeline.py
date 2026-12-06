@@ -38,52 +38,40 @@ class Observation:
     pixels: np.ndarray
     timestamp_ms: int
     seq: int
+    timestamp_ns: int | None = None
 
 
-class FramePipeline:
-    """One periodic producer plus concurrent question callers.
-
-    Acquisition and seq allocation share one short lock. Periodic comparison,
-    classification and disk writes do not hold that lock, so question capture
-    can acquire pixels while a previous periodic frame is being processed.
-    """
-
+class FrameCapture:
+    """Common acquisition, validation and JPEG storage for a session."""
     def __init__(self, session_id: str, region: CaptureRegion, clock: SessionClockView,
-                 backend: CaptureBackend, store: FrameStore, comparator: SSIMComparator,
-                 classifier: FrameClassifier) -> None:
+                 backend: CaptureBackend, store: FrameStore) -> None:
         self.session_id = session_id
         self.region = region
         self.clock = clock
         self.backend = backend
         self.store = store
-        self.comparator = comparator
-        self.classifier = classifier
-        self._classification_failures = 0
         self._acquisition = Lock()
         self._periodic = Lock()
         self._seq = 0
-        self._previous: np.ndarray | None = None
-        self._representative: np.ndarray | None = None
-        self._record: FrameRecord | None = None
 
     def set_region(self, region: CaptureRegion) -> None:
-        # Processor only permits this after all active operations have drained.
         with self._periodic, self._acquisition:
             self.region = region
-            self._previous = self._representative = self._record = None
 
-    def _acquire(self) -> Observation:
+    def _acquire(self, *, precise: bool = False) -> Observation:
         with self._acquisition:
             timestamp = None
             try:
                 raw = self.backend.grab(self.region)
-                timestamp = self.clock.now_ms()  # immediately after grab, before processing/I/O
+                read_ns = getattr(self.clock, "now_ns", None) if precise else None
+                timestamp_ns = read_ns() if read_ns is not None else None
+                timestamp = self.clock.now_ms() if timestamp_ns is None else timestamp_ns // 1_000_000
                 self._seq += 1
                 pixels = normalize_bgr(raw)
                 if (not getattr(self.backend, "dynamic_dimensions", False)
                         and pixels.shape[:2] != (self.region.height, self.region.width)):
                     raise ValueError("backend image size differs from CaptureRegion")
-                return Observation(pixels, timestamp, self._seq)
+                return Observation(pixels, timestamp, self._seq, timestamp_ns)
             except Exception as exc:
                 raise FrameProcessingError("CAPTURE_FAILED", str(exc), timestamp) from exc
 
@@ -94,6 +82,26 @@ class FramePipeline:
         except Exception as exc:
             raise FrameProcessingError("SAVE_FAILED", str(exc), observation.timestamp_ms) from exc
         return frame_id, path
+
+
+class FramePipeline(FrameCapture):
+    """One periodic producer plus concurrent question snapshots."""
+
+    def __init__(self, session_id: str, region: CaptureRegion, clock: SessionClockView,
+                 backend: CaptureBackend, store: FrameStore, comparator: SSIMComparator,
+                 classifier: FrameClassifier) -> None:
+        super().__init__(session_id, region, clock, backend, store)
+        self.comparator = comparator
+        self.classifier = classifier
+        self._classification_failures = 0
+        self._previous: np.ndarray | None = None
+        self._representative: np.ndarray | None = None
+        self._record: FrameRecord | None = None
+
+    def set_region(self, region: CaptureRegion) -> None:
+        with self._periodic, self._acquisition:
+            self.region = region
+            self._previous = self._representative = self._record = None
 
     def periodic(self) -> FrameRecord:
         with self._periodic:

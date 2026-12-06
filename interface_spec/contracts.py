@@ -52,6 +52,7 @@ class FrameDecision(StrEnum):
     NEW_REPRESENTATIVE = "new_representative"
     REUSED = "reused"
     QUESTION_SNAPSHOT = "question_snapshot"
+    PERIODIC_SAVE = "periodic_save"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,16 +83,19 @@ class FrameRecord:
     capture_seq: int
     timestamp_ms: int
     image_path: str  # 세션 폴더를 기준으로 한 상대 경로, / 구분자 사용
-    frame_type: FrameType
+    frame_type: FrameType | None
     source: FrameSource
     group_id: str | None
     decision: FrameDecision
+    timestamp_ns: int | None = None
 
     def __post_init__(self) -> None:
         if self.capture_seq < 0:
             raise ValueError("capture_seq must be non-negative")
         if self.timestamp_ms < 0:
             raise ValueError("timestamp_ms must be non-negative")
+        if self.timestamp_ns is not None and self.timestamp_ns // 1_000_000 != self.timestamp_ms:
+            raise ValueError("inconsistent frame times")
         path = PurePosixPath(self.image_path)
         if (
             not self.image_path
@@ -103,7 +107,12 @@ class FrameRecord:
             or path.parts[0] != "frames"
         ):
             raise ValueError("image_path must be relative to session_dir/frames")
-        if self.source == FrameSource.PERIODIC:
+        if self.decision == FrameDecision.PERIODIC_SAVE:
+            if self.source != FrameSource.PERIODIC or self.group_id is not None or self.frame_type is not None:
+                raise ValueError("unconditional periodic capture has no group or classification")
+        elif self.frame_type is None:
+            raise ValueError("frame type is required for grouped frames and snapshots")
+        elif self.source == FrameSource.PERIODIC:
             if not self.group_id or self.decision == FrameDecision.QUESTION_SNAPSHOT:
                 raise ValueError("periodic frame needs group_id and periodic decision")
         elif self.group_id is not None or self.decision != FrameDecision.QUESTION_SNAPSHOT:
@@ -119,6 +128,7 @@ class TranscriptSegment:
     start_ms: int
     end_ms: int
     text: str
+    source_audio_end_ms: int | None = None
 
     def __post_init__(self) -> None:
         if self.start_ms < 0 or self.end_ms <= self.start_ms:
@@ -168,29 +178,30 @@ class RAGSearchHit:
 
 @dataclass(frozen=True, slots=True)
 class QuestionRequest:
-    """앱이 만든 질문. 두 즉시 캡처 Record를 직접 포함하여 큐 지연을 회피."""
+    """앱이 만든 질문. Full 전략의 즉시 캡처는 큐를 거치지 않는다."""
 
     session_id: str
     question_id: str
     text: str
     input_started_ms: int
     submitted_ms: int
-    input_frame: FrameRecord
-    submit_frame: FrameRecord
+    input_frame: FrameRecord | None = None
+    submit_frame: FrameRecord | None = None
+    submitted_ns: int | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():
             raise ValueError("question text must not be empty")
         if self.input_started_ms < 0 or self.submitted_ms < self.input_started_ms:
             raise ValueError("invalid question timing")
-        if self.input_frame.source != FrameSource.QUESTION_START:
-            raise ValueError("input_frame must have QUESTION_START source")
-        if self.submit_frame.source != FrameSource.QUESTION_SUBMIT:
-            raise ValueError("submit_frame must have QUESTION_SUBMIT source")
-        if self.input_frame.session_id != self.session_id:
-            raise ValueError("input_frame session mismatch")
-        if self.submit_frame.session_id != self.session_id:
-            raise ValueError("submit_frame session mismatch")
+        if self.submitted_ns is not None and self.submitted_ns // 1_000_000 != self.submitted_ms:
+            raise ValueError("inconsistent question times")
+        if (self.input_frame is None) != (self.submit_frame is None):
+            raise ValueError("question snapshots must be supplied together")
+        for frame, source in ((self.input_frame, FrameSource.QUESTION_START),
+                              (self.submit_frame, FrameSource.QUESTION_SUBMIT)):
+            if frame is not None and (frame.source != source or frame.session_id != self.session_id):
+                raise ValueError(f"invalid question snapshot for {source}")
 
 
 @dataclass(frozen=True, slots=True)

@@ -188,7 +188,7 @@ class AnalyzerTests(unittest.TestCase):
         self.assertIsNone(self.data()["transcripts"][0]["observed_frame_id"])
 
     def test_overlap_gaps_use_union(self):
-        self.edit("DELETE FROM transcripts; INSERT INTO transcripts VALUES ('SYNTHETIC_멘토링_데모','a',0,10000,'a'),('SYNTHETIC_멘토링_데모','b',2000,3000,'b'),('SYNTHETIC_멘토링_데모','c',12000,13000,'c')")
+        self.edit("DELETE FROM transcripts; INSERT INTO transcripts (session_id, segment_id, start_ms, end_ms, text) VALUES ('SYNTHETIC_멘토링_데모','a',0,10000,'a'),('SYNTHETIC_멘토링_데모','b',2000,3000,'b'),('SYNTHETIC_멘토링_데모','c',12000,13000,'c')")
         self.assertEqual(self.data()["gaps"], [{"start_ms":10000,"end_ms":12000,"duration_ms":2000}])
 
     def test_recorded_context_order_and_null_rag_preserved(self):
@@ -211,7 +211,7 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(len(data["questions"]), 8)
 
     def test_multiple_sessions_require_explicit_selection(self):
-        self.edit("INSERT INTO transcripts VALUES ('other','other-s',0,1,'다른 세션')")
+        self.edit("INSERT INTO transcripts (session_id, segment_id, start_ms, end_ms, text) VALUES ('other','other-s',0,1,'다른 세션')")
         with self.assertRaises(ValueError):
             read_session(self.session)
         data = analyze(read_session(self.session,"other"))

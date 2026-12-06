@@ -38,6 +38,9 @@ class LLMRequest:
 class Usage:
     input_tokens: int
     output_tokens: int
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cache_write_12h_tokens: int | None = None
 
 
 class LLMError(Exception):
@@ -92,6 +95,9 @@ class LLMClient(Protocol):
 class _GeneratorStream:
     def __init__(self) -> None:
         self.usage: Usage | None = None
+        self.response_id: str | None = None
+        self.response_model: str | None = None
+        self.service_tier: str | None = None
         self._gen: Iterator[str] | None = None
 
     def _bind(self, gen: Iterator[str]) -> _GeneratorStream:
@@ -148,6 +154,17 @@ class FakeLLM:
 
 
 class OpenAIClient:
+    @staticmethod
+    def configured_settings() -> dict:
+        detail = os.environ.get("CLUE_IMAGE_DETAIL") or "auto"
+        return {
+            "model": os.environ.get("CLUE_MODEL") or DEFAULT_MODEL,
+            "reasoning_effort": os.environ.get("CLUE_REASONING_EFFORT") or None,
+            "image_detail": detail if detail in IMAGE_DETAILS else "auto",
+            "max_output_tokens": env_int("CLUE_MAX_OUTPUT_TOKENS", None),
+            "timeout_s": env_int("CLUE_TIMEOUT_S", DEFAULT_TIMEOUT_S),
+        }
+
     def __init__(
         self,
         model: str | None = None,
@@ -157,12 +174,13 @@ class OpenAIClient:
         client: Any | None = None,
         timeout_s: float | None = None,
     ) -> None:
-        self.model = model or os.environ.get("CLUE_MODEL") or DEFAULT_MODEL
-        self.reasoning_effort = reasoning_effort or os.environ.get("CLUE_REASONING_EFFORT") or None
-        detail = image_detail or os.environ.get("CLUE_IMAGE_DETAIL") or "auto"
+        settings = self.configured_settings()
+        self.model = model or settings["model"]
+        self.reasoning_effort = reasoning_effort or settings["reasoning_effort"]
+        detail = image_detail or settings["image_detail"]
         self.image_detail = detail if detail in IMAGE_DETAILS else "auto"
-        self.max_output_tokens = max_output_tokens or env_int("CLUE_MAX_OUTPUT_TOKENS", None)
-        self.timeout_s = timeout_s or env_int("CLUE_TIMEOUT_S", DEFAULT_TIMEOUT_S)
+        self.max_output_tokens = max_output_tokens or settings["max_output_tokens"]
+        self.timeout_s = timeout_s or settings["timeout_s"]
         if client is None:
             try:
                 from openai import OpenAI
@@ -174,6 +192,8 @@ class OpenAIClient:
             except Exception as exc:
                 raise LLMError("llm_unavailable", str(exc)) from exc
         self._client = client
+        base_url = getattr(client, "base_url", None)
+        self.public_openai_endpoint = getattr(base_url, "host", None) == "api.openai.com"
 
     def build_input(self, request: LLMRequest) -> list[dict[str, Any]]:
         content: list[dict[str, Any]] = []
@@ -192,6 +212,8 @@ class OpenAIClient:
             "instructions": request.instructions,
             "input": self.build_input(request),
             "stream": True,
+            "truncation": "disabled",
+            "service_tier": "auto",
         }
         if self.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.reasoning_effort}
@@ -200,6 +222,8 @@ class OpenAIClient:
         try:
             events = self._client.responses.create(**kwargs)
         except Exception as exc:
+            if _context_limit(exc):
+                raise LLMError("llm_context_limit", str(exc)) from exc
             if getattr(exc, "status_code", None) in (401, 403):
                 raise LLMError("llm_auth_failed", "OpenAI 인증에 실패했습니다. CLUE 설정에서 API 키와 권한을 확인하세요.") from exc
             if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
@@ -209,23 +233,43 @@ class OpenAIClient:
         return stream._bind(self._read(events, stream))
 
     def _read(self, events: Any, stream: _GeneratorStream) -> Iterator[str]:
+        completed = False
         try:
             for event in events:
                 kind = getattr(event, "type", "")
+                response = getattr(event, "response", None)
+                if response is not None:
+                    stream.response_id = getattr(response, "id", None) or stream.response_id
+                    stream.response_model = getattr(response, "model", None) or stream.response_model
+                    stream.service_tier = getattr(response, "service_tier", None) or stream.service_tier
+                    usage = getattr(response, "usage", None)
+                    if usage is not None:
+                        details = getattr(usage, "input_tokens_details", None)
+                        writes = getattr(details, "cache_write_tokens_details", None)
+                        stream.usage = Usage(
+                            usage.input_tokens, usage.output_tokens,
+                            getattr(details, "cached_tokens", None),
+                            getattr(details, "cache_write_tokens", None),
+                            getattr(writes, "ttl_12h_tokens", None),
+                        )
                 if kind == "response.output_text.delta":
                     yield event.delta
                 elif kind == "response.completed":
-                    usage = getattr(event.response, "usage", None)
-                    if usage is not None:
-                        stream.usage = Usage(usage.input_tokens, usage.output_tokens)
+                    completed = True
                 elif kind == "response.failed":
                     error = getattr(event.response, "error", None)
-                    raise LLMError("llm_response_failed", getattr(error, "message", "response failed"))
+                    code = "llm_context_limit" if _context_limit(error) else "llm_response_failed"
+                    raise LLMError(code, getattr(error, "message", "response failed"))
                 elif kind == "response.incomplete":
                     details = getattr(event.response, "incomplete_details", None)
-                    raise LLMError("llm_incomplete", str(getattr(details, "reason", "incomplete")))
+                    reason = str(getattr(details, "reason", "incomplete"))
+                    code = "llm_context_limit" if reason in _CONTEXT_CODES else "llm_incomplete"
+                    raise LLMError(code, reason)
                 elif kind == "error":
-                    raise LLMError("llm_stream_error", getattr(event, "message", "stream error"))
+                    code = "llm_context_limit" if _context_limit(event) else "llm_stream_error"
+                    raise LLMError(code, getattr(event, "message", "stream error"))
+            if not completed:
+                raise LLMError("llm_stream_error", "OpenAI stream ended before response.completed", True)
         except LLMError:
             raise
         except Exception as exc:
@@ -234,6 +278,20 @@ class OpenAIClient:
             close = getattr(events, "close", None)
             if close is not None:
                 close()
+
+
+_CONTEXT_CODES = {"context_length_exceeded", "context_window_exceeded", "input_too_long"}
+
+
+def _context_limit(error: Any) -> bool:
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    code = getattr(error, "code", None)
+    if isinstance(body, dict):
+        code = code or body.get("code")
+    message = str(getattr(error, "message", None) or error).lower()
+    return code in _CONTEXT_CODES or "maximum context length" in message or "exceeds the context window" in message
 
 
 def _data_url(path: Path) -> str:

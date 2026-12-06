@@ -18,6 +18,7 @@ from .capture import CaptureBackend, MSSCapture
 from .classification import FrameClassifier, PlusLClassifier, SERVICE_LAYOUT_MODEL
 from .comparison import DEFAULT_GROUP_THRESHOLD, DEFAULT_REPRESENTATIVE_THRESHOLD, SSIMComparator
 from .pipeline import FramePipeline, FrameProcessingError
+from .recent_window import RecentWindowCapture
 from .storage import JPEGFrameStore
 
 log = logging.getLogger(__name__)
@@ -39,14 +40,17 @@ class FrameProcessor(FrameProcessorAPI):
                  classifier_factory: Callable[[], FrameClassifier] | None = None,
                  interval_s: float = 1.0,
                  queue_timeout_s: float = .2, comparison_max_side: int | None = 960,
-                 jpeg_quality: int = 90) -> None:
+                 jpeg_quality: int = 90, store_every_frame: bool = False) -> None:
         if not isfinite(interval_s) or interval_s <= 0:
             raise ValueError("interval_s must be finite and positive")
         if not isfinite(queue_timeout_s) or queue_timeout_s < 0:
             raise ValueError("queue_timeout_s must be finite and non-negative")
         if not 1 <= jpeg_quality <= 100:
             raise ValueError("jpeg_quality must be in [1, 100]")
-        if ssim_threshold is not None:
+        self._store_every_frame = store_every_frame
+        if store_every_frame:
+            self._comparator = None
+        elif ssim_threshold is not None:
             if group_threshold is not None or representative_threshold is not None:
                 raise ValueError("use ssim_threshold alone or configure group and representative thresholds")
             self._comparator = SSIMComparator(ssim_threshold, comparison_max_side)
@@ -62,7 +66,7 @@ class FrameProcessor(FrameProcessorAPI):
         self._jpeg_quality = jpeg_quality
         self._cv = Condition()
         self._region: CaptureRegion | None = None
-        self._pipeline: FramePipeline | None = None
+        self._pipeline: FramePipeline | RecentWindowCapture | None = None
         self._thread: Thread | None = None
         self._queue: Queue[IngestEvent] | None = None
         self._on_error: ErrorCallback | None = None
@@ -75,6 +79,22 @@ class FrameProcessor(FrameProcessorAPI):
         self._pending: FrameRecord | None = None
         self._next_due = 0.0
         self._report_context = local()
+
+    @property
+    def capture_settings(self) -> dict:
+        settings = {"interval_s": self._interval, "jpeg_quality": self._jpeg_quality, "format": "jpeg",
+                    "backend": type(self._backend).__name__, "store_every_frame": self._store_every_frame,
+                    "window_capture": bool(getattr(self._backend, "dynamic_dimensions", False))}
+        if self._comparator is not None:
+            settings.update(ssim_group_threshold=self._comparator.threshold,
+                            ssim_representative_threshold=self._comparator.representative_threshold,
+                            ssim_max_side=self._comparator.max_side)
+        return settings
+
+    def wait_for_periodic_delivery(self, timeout: float) -> bool:
+        """Let an in-flight capture finish saving and publishing before selection."""
+        with self._cv:
+            return self._cv.wait_for(lambda: not self._periodic_busy, timeout) and self._fault is None
 
     @property
     def pending_record(self) -> FrameRecord | None:
@@ -104,13 +124,16 @@ class FrameProcessor(FrameProcessorAPI):
                 store = JPEGFrameStore(session_dir, self._jpeg_quality)
                 if any(store.frames_dir.iterdir()):
                     raise ValueError("start requires a fresh session; use pause/resume for the current session")
-                try:
-                    classifier = self._initialize_classifier(self._region)
-                except Exception as exc:
-                    raise FrameProcessingError("PROCESSING_FAILED",
-                                               f"frame classifier initialization failed: {exc}") from exc
-                self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
-                                               store, self._comparator, classifier)
+                if self._store_every_frame:
+                    self._pipeline = RecentWindowCapture(session_id, self._region, clock, self._backend, store)
+                else:
+                    try:
+                        classifier = self._initialize_classifier(self._region)
+                    except Exception as exc:
+                        raise FrameProcessingError("PROCESSING_FAILED",
+                                                   f"frame classifier initialization failed: {exc}") from exc
+                    self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
+                                                   store, self._comparator, classifier)
                 self._queue, self._on_error = output_queue, on_error
                 self._running, self._closing, self._prepared = True, False, False
                 self._fault = self._pending = None
@@ -208,6 +231,8 @@ class FrameProcessor(FrameProcessorAPI):
             raise error
 
     def capture_now(self, source: FrameSource) -> FrameRecord:
+        if self._store_every_frame:
+            raise RuntimeError("this capture strategy uses periodic frames only")
         if source not in (FrameSource.QUESTION_START, FrameSource.QUESTION_SUBMIT):
             raise ValueError("capture_now accepts only QUESTION_START or QUESTION_SUBMIT")
         with self._cv:

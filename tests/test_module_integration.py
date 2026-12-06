@@ -150,6 +150,7 @@ class ModuleIntegrationTests(unittest.TestCase):
             self.assertIsInstance(event, TranscriptSegment)
             self.assertEqual(event.session_id, "session")
             self.assertEqual(event.text, "offline lecture transcript")
+            self.assertEqual(event.source_audio_end_ms, 50)
         finally:
             audio.stop()
         self.assertFalse(errors)

@@ -42,7 +42,7 @@ _TYPE_PRIORITY = {FrameType.VISUAL: 0, FrameType.UNKNOWN: 1, FrameType.TEXT: 2}
 
 @dataclass(frozen=True, slots=True)
 class ContextSelection:
-    question_type: QuestionType
+    question_type: QuestionType | None
     snapshots: tuple[FrameRecord, ...]
     past_frames: tuple[StoredFrame, ...]
     recent_frames: tuple[StoredFrame, ...]
@@ -190,6 +190,8 @@ def _visual_around(window, t_star: int, limit: int) -> tuple[StoredFrame, ...]:
 
 
 def _snapshots(request: QuestionRequest) -> tuple[FrameRecord, ...]:
+    if request.input_frame is None or request.submit_frame is None:
+        return ()
     if request.input_frame.frame_id == request.submit_frame.frame_id:
         return (request.submit_frame,)
     return (request.input_frame, request.submit_frame)

@@ -20,11 +20,15 @@ class SessionClock:
 
     def now_ms(self) -> int:
         """현재까지의 누적 활성 수집 시간(밀리초)을 반환한다."""
+        return self.now_ns() // 1_000_000
+
+    def now_ns(self) -> int:
+        """같은 밀리초 안의 캡처와 질문 제출 순서도 구분한다."""
         with self._lock:
             elapsed = self._elapsed_ns
             if self._running_since_ns is not None:
                 elapsed += monotonic_ns() - self._running_since_ns
-            return elapsed // 1_000_000
+            return elapsed
 
     def pause(self) -> None:
         """수집 모듈 두 곳의 '새 수집 중지' 확인 후 앱이 호출한다."""

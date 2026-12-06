@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib.util import find_spec
 import logging
 import os
@@ -13,6 +13,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QThreadPool, Qt, Signal, Slot
 
 from core import SessionManager, SessionResources
+from context_qa.recent_window import MODE as RECENT_WINDOW
 from interface_spec.contracts import (
     AnswerEvent,
     AnswerCancelled,
@@ -45,7 +46,7 @@ log = logging.getLogger(__name__)
 class _QuestionDraft:
     question_id: str
     input_started_ms: int
-    input_frame: FrameRecord
+    input_frame: FrameRecord | None
 
 
 class DesktopController(QObject):
@@ -67,12 +68,15 @@ class DesktopController(QObject):
         context_qa: ContextQAAPI,
         session_manager: SessionManager | None = None,
         parent: QObject | None = None,
+        *,
+        evaluation_mode: str = "full",
     ) -> None:
         super().__init__(parent)
         self.session_manager = session_manager or SessionManager()
         self.frame_processor = frame_processor
         self.audio_processor = audio_processor
         self.context_qa = context_qa
+        self._evaluation_mode = evaluation_mode
         self._session: SessionResources | None = None
         self._state = SessionState.IDLE
         self._region: CaptureRegion | None = None
@@ -169,6 +173,17 @@ class DesktopController(QObject):
                 )
                 self._started_modules.append("audio")
                 self._start_audio(session, audio_device_id, callback)
+                record_settings = getattr(self.context_qa, "record_capture_settings", None)
+                if record_settings is not None:
+                    audio = getattr(self.audio_processor, "capture_settings", None)
+                    record_settings(
+                        capture=getattr(self.frame_processor, "capture_settings", None),
+                        capture_regions=[{"at_ms": 0, **asdict(region)}],
+                        audio=audio or {"enabled": False, "device_id": audio_device_id},
+                    )
+                log.info("CLUE session %s evaluation strategy: %s", session.session_id, self._evaluation_mode)
+                label = "Recent-window Baseline" if self._evaluation_mode == RECENT_WINDOW else "CLUE (full)"
+                self.runtime_notice.emit(f"평가 전략 · {label}")
             except Exception:
                 self._rollback_start(session)
                 raise
@@ -230,9 +245,12 @@ class DesktopController(QObject):
             raise RuntimeError("start rollback failed: " + "; ".join(errors))
 
     def set_capture_region(self, region: CaptureRegion) -> None:
-        self._region = region
         if self._state in (SessionState.RUNNING, SessionState.PAUSED):
             self.frame_processor.set_region(region)
+            record_settings = getattr(self.context_qa, "record_capture_settings", None)
+            if record_settings is not None and self._session is not None:
+                record_settings(capture_region_change={"at_ms": self._session.clock.now_ms(), **asdict(region)})
+        self._region = region
 
     def clear_capture_region(self) -> None:
         if self._state != SessionState.IDLE:
@@ -316,7 +334,9 @@ class DesktopController(QObject):
             raise RuntimeError("a question is already active")
         question_id = uuid4().hex
         input_started_ms = self._session.clock.now_ms()
-        frame = self.frame_processor.capture_now(FrameSource.QUESTION_START)
+        frame = None
+        if self._evaluation_mode != RECENT_WINDOW:
+            frame = self.frame_processor.capture_now(FrameSource.QUESTION_START)
         draft = _QuestionDraft(question_id, input_started_ms, frame)
         self._question_drafts[question_id] = draft
         self._active_question_id = question_id
@@ -335,15 +355,23 @@ class DesktopController(QObject):
             raise RuntimeError("questions require a running session")
         if self._active_question_id != question_id:
             raise RuntimeError("question is not the active draft")
-        submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
+        submitted_ns = None
+        submit_frame = None
+        if self._evaluation_mode == RECENT_WINDOW:
+            submitted_ns = self._session.clock.now_ns()
+            submitted_ms = submitted_ns // 1_000_000
+        else:
+            submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
+            submitted_ms = self._session.clock.now_ms()
         request = QuestionRequest(
             session_id=self._session.session_id,
             question_id=question_id,
             text=text,
             input_started_ms=draft.input_started_ms,
-            submitted_ms=self._session.clock.now_ms(),
+            submitted_ms=submitted_ms,
             input_frame=draft.input_frame,
             submit_frame=submit_frame,
+            submitted_ns=submitted_ns,
         )
         self._question_drafts.pop(question_id, None)
         self.context_qa.ask_async(request)
@@ -416,18 +444,25 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     from .disabled import DisabledAudioProcessor
     from .runtime import AutoFrameClassifier, CPU_WHISPER, GPU_WHISPER, automatic_audio_options
 
+    evaluation_mode = os.environ.get("CLUE_EVALUATION_MODE", "full").strip().lower()
+    if evaluation_mode not in {"full", RECENT_WINDOW}:
+        raise ValueError("CLUE_EVALUATION_MODE must be 'full' or 'recent_window'")
+    recent_window = evaluation_mode == RECENT_WINDOW
     classifier_mode = os.environ.get("CLUE_FRAME_CLASSIFIER", "auto").strip().lower()
     capture_backend = WindowsWindowCapture()
-    if classifier_mode == "cpu":
-        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
+    classifier_factory = None
+    if not recent_window:
+        if classifier_mode == "cpu":
+            from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
-        classifier_factory = LayoutHeuristicClassifier
-    elif classifier_mode in {"auto", "gpu"}:
-        def classifier_factory():
-            return AutoFrameClassifier(controller.runtime_notice.emit, require_gpu=classifier_mode == "gpu")
-    else:
-        raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
-    frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend)
+            classifier_factory = LayoutHeuristicClassifier
+        elif classifier_mode in {"auto", "gpu"}:
+            def classifier_factory():
+                return AutoFrameClassifier(controller.runtime_notice.emit, require_gpu=classifier_mode == "gpu")
+        else:
+            raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
+    frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend,
+                           store_every_frame=recent_window)
 
     audio_enabled = os.environ.get("CLUE_ENABLE_AUDIO", "1").strip().lower() in {"1", "true", "yes"}
     audio_device = os.environ.get("CLUE_ASR_DEVICE", "auto").strip().lower()
@@ -451,19 +486,23 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
         audio = DisabledAudioProcessor()
 
     reranker = None
-    if os.environ.get("CLUE_USE_KO_RERANKER", "0").strip().lower() in {"1", "true", "yes"}:
+    if not recent_window and os.environ.get("CLUE_USE_KO_RERANKER", "0").strip().lower() in {"1", "true", "yes"}:
         from rag.reranker import KoReranker
 
         reranker = KoReranker(device=os.environ.get("CLUE_RERANKER_DEVICE", "cpu"))
     key_configured = bool(os.environ.get("OPENAI_API_KEY", "").strip())
     fake_llm = os.environ.get("CLUE_FAKE_LLM", "0").strip().lower() in {"1", "true", "yes"}
     embedder = None
-    if find_spec("sentence_transformers") is not None:
+    if not recent_window and find_spec("sentence_transformers") is not None:
         from rag.embeddings import DEFAULT_EMBEDDING_REVISION, SentenceTransformerEmbedder
 
         embedder = SentenceTransformerEmbedder(local_files_only=True, revision=DEFAULT_EMBEDDING_REVISION)
-    context = create_context_qa(fake_llm=fake_llm, rag="hybrid", reranker=reranker, embedder=embedder)
-    controller = DesktopController(frame, audio, context, parent=parent)
+    context = create_context_qa(
+        fake_llm=fake_llm, rag="none" if recent_window else "hybrid", strategy=evaluation_mode,
+        reranker=reranker, embedder=embedder,
+        wait_for_capture=frame.wait_for_periodic_delivery if recent_window else None,
+    )
+    controller = DesktopController(frame, audio, context, parent=parent, evaluation_mode=evaluation_mode)
     controller.uses_real_qa = not fake_llm
     if audio_enabled and audio_device == "auto":
         controller._automatic_audio_options = lambda: automatic_audio_options(
@@ -475,6 +514,8 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
         controller.startup_notices = ("실제 질의응답을 사용하려면 설정에서 OpenAI API 키를 입력하세요.",)
     if not audio_enabled:
         controller.startup_notices += ("음성 수집이 꺼져 있습니다. 화면 기반 질의응답을 사용할 수 있습니다.",)
+    if recent_window:
+        controller.startup_notices += ("평가 전략 · Recent-window Baseline",)
     controller.window_capture_backend = capture_backend
     controller.audio_enabled = audio_enabled
     return controller
