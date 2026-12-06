@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 
@@ -23,6 +24,38 @@ PAST_CUES = (
     "이전에",
     "지난번",
 )
+
+PAST_PATTERNS = (
+    r"앞\s*부분",
+    r"앞쪽",
+    r"앞에",
+    r"앞서",
+    r"처음에",
+    r"처음부터",
+    r"초반",
+    r"도입부",
+    r"시작할\s*때",
+    r"전반부",
+    r"아까",
+    r"조금\s*전",
+    r"방금\s*전",
+    r"전에",
+    r"지난번",
+    r"몇\s*분\s*전",
+    r"오늘\s*강의에서",
+    r"오늘\s*배운",
+    r"이번\s*강의에서",
+    r"이미\s*배운",
+    r"배웠던",
+    r"배웠다고",
+    r"설명했던",
+    r"말했던",
+    r"나왔던",
+    r"다뤘던",
+    r"(?:비교|설명|정리|말|언급|소개)(?:한|했던)\s*내용",
+)
+
+STRONG_DEICTIC = r"(?:지금(?!까지)|현재|여기)"
 
 VISUAL_NOUNS = (
     "그래프",
@@ -88,6 +121,10 @@ LECTURE_DISPUTE_CUES = (
 )
 
 
+_PAST = re.compile("|".join(PAST_PATTERNS))
+_STRONG_DEICTIC = re.compile(STRONG_DEICTIC)
+
+
 def classify(text: str) -> QuestionType:
     normalized = " " + " ".join(text.split()) + " "
 
@@ -103,7 +140,9 @@ def classify(text: str) -> QuestionType:
     elif has(CONTRADICTION_CUES):
         return QuestionType.DISPUTE_ANSWER
     visual = has(VISUAL_NOUNS)
-    if has(PAST_CUES):
+    if visual and _STRONG_DEICTIC.search(normalized):
+        return QuestionType.CURRENT_VISUAL
+    if has(PAST_CUES) or _PAST.search(normalized):
         return QuestionType.PAST_VISUAL if visual else QuestionType.PAST
     if visual and has(DEICTIC_CUES):
         return QuestionType.CURRENT_VISUAL
