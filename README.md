@@ -29,7 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 
 PySide6 앱이 공통 세션 ID·시계·이벤트 큐를 준비합니다. 프레임과 음성 모듈은 관측과 전사를 이벤트 큐로 전달하고, 맥락 관리 모듈이 SQLite 쓰기를 전담합니다. 질문과 답변 이벤트는 앱과 맥락 관리 모듈 사이에서 직접 오갑니다. [전체 데이터 흐름](interface_spec/README.md)
 
-최종 정량 비교용 Recent-window Baseline은 `CLUE_EVALUATION_MODE=recent_window`로 실행합니다. 기본값은 `full`입니다. [평가 실행 및 결과 추출 가이드](docs/recent-window-evaluation.md)
+앱 상단에서 `CLUE Full`과 `Recent-window`를 선택합니다. `CLUE_EVALUATION_MODE`는 앱을 열 때의 초기 선택을 지정하며 기본값은 `full`입니다. 창이 뜨면 선택한 모드에 필요한 모델을 백그라운드에서 준비합니다. [평가 실행 및 결과 추출 가이드](docs/recent-window-evaluation.md)
 
 ## 세션 분석기
 

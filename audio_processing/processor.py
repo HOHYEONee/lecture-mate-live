@@ -43,6 +43,7 @@ class AudioProcessor:
         # [설정] device_id: "default" (기본 WASAPI 출력 사용; set_device로 변경).
         self._device_id = "default"
         self._state = "idle"
+        self._model_prepared = False
         self._lock = RLock()
         self._halt = Event()
         self._capture_thread = self._worker = None
@@ -73,6 +74,13 @@ class AudioProcessor:
                 raise RuntimeError("change audio device only while idle")
             self._device_id = str(device_id)
 
+    def prepare_model(self) -> None:
+        """Load Whisper weights without opening the loopback stream."""
+        with self._lock:
+            if not self._model_prepared:
+                self._transcriber.prepare()
+                self._model_prepared = True
+
     # [외부 호출] 세션·공통 시계·큐·오류 콜백을 받아 모델·장치를 준비하고 수집·전사 워커를 시작한다.
     def start(self, session_id, clock, output_queue, on_error) -> None:
         with self._lock:
@@ -96,7 +104,7 @@ class AudioProcessor:
                     # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.reset_context: 이전 전사 문맥 초기화.
                     self._transcriber.reset_context()
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.prepare: 음성 인식 모델 준비.
-                self._transcriber.prepare()
+                self.prepare_model()
                 stage = "capture"
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.WasapiLoopbackSource.prepare: 루프백 장치·스트림 준비.
                 self._source.prepare(self._device_id)

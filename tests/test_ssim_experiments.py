@@ -163,11 +163,12 @@ class ExperimentTests(unittest.TestCase):
                 backend = SequenceBackend(chain(self.images, repeat(self.images[-1])))
                 service_dir = self.root / f"worker_{mode}"
                 service_dir.mkdir()
-                processor = FrameProcessor(backend=backend, interval_s=0.01, **options)
+                processor = FrameProcessor(
+                    backend=backend, classifier_factory=Unclassified, interval_s=0.01, **options,
+                )
                 processor.set_region(self.region)
                 output, errors = Queue(), Queue()
-                with patch.object(processor, "_initialize_classifier", return_value=Unclassified()):
-                    processor.start(mode, str(service_dir), RawClock(), output, errors.put)
+                processor.start(mode, str(service_dir), RawClock(), output, errors.put)
                 try:
                     records = [output.get(timeout=2) for _ in self.images]
                 finally:

@@ -114,37 +114,52 @@ def run_probe(kind: str, model: Path | None = None) -> dict:
 
 
 class AutoFrameClassifier:
-    """Select once per frame session and keep the selected classifier consistent."""
+    """Load the classifier before the region-specific warm-up."""
 
     def __init__(self, notice, *, require_gpu: bool = False) -> None:
         self._notice = notice
         self._require_gpu = require_gpu
         self._classifier = None
 
-    def warm_up(self, width: int, height: int) -> None:
+    def prepare(self) -> None:
+        if self._classifier is not None:
+            return
         from frame_processing.classification import PlusLClassifier
-        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
         self._notice("프레임 GPU 호환성을 확인하는 중입니다.")
         probe = run_probe("frame")
         reason = probe.get("reason")
         if probe["ok"]:
             try:
-                classifier = PlusLClassifier(f"gpu:{probe['index']}")
-                classifier.warm_up(width, height)
+                self._classifier = PlusLClassifier(f"gpu:{probe['index']}")
             except Exception as exc:
                 if self._require_gpu:
                     raise
                 reason = str(exc)
             else:
-                self._classifier = classifier
                 self._notice(f"프레임 GPU · {probe['name']} · PP-DocLayout_plus-L")
                 return
         if self._require_gpu:
             raise RuntimeError(f"GPU 프레임 분류 초기화 실패: {reason}")
+        self._use_cpu(reason)
+
+    def _use_cpu(self, reason) -> None:
+        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
+
         log.warning("Frame GPU unavailable: %s", reason)
         self._classifier = LayoutHeuristicClassifier()
         self._notice(f"프레임 CPU 호환 모드 · {reason}")
+
+    def warm_up(self, width: int, height: int) -> None:
+        self.prepare()
+        warm_up = getattr(self._classifier, "warm_up", None)
+        if callable(warm_up):
+            try:
+                warm_up(width, height)
+            except Exception as exc:
+                if self._require_gpu:
+                    raise
+                self._use_cpu(str(exc))
 
     def classify(self, bgr):
         return self._classifier.classify(bgr)

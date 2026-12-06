@@ -6,14 +6,13 @@ import os
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QTimer, Qt, QSize, Slot
+from PySide6.QtCore import QByteArray, QSignalBlocker, QTimer, Qt, QSize, Slot
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextCursor
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QFrame,
     QLabel,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMainWindow,
     QComboBox,
@@ -37,7 +36,7 @@ from interface_spec.contracts import (
     SessionState,
 )
 
-from .controller import DesktopController
+from .controller import DesktopController, EVALUATION_MODES
 from .region_selector import RegionSelector
 from .settings import save_openai_api_key
 
@@ -290,6 +289,14 @@ class MainWindow(QMainWindow):
         self.state_label.setObjectName("sessionState")
         self.elapsed_label = QLabel("00:00:00")
         self.elapsed_label.setObjectName("runtime")
+        self.evaluation_mode_select = QComboBox()
+        self.evaluation_mode_select.setAccessibleName("평가 모드")
+        for mode, label in EVALUATION_MODES.items():
+            self.evaluation_mode_select.addItem(label, mode)
+        self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(controller.evaluation_mode))
+        self.evaluation_mode_select.setVisible(controller.supports_evaluation_modes)
+        self.evaluation_mode_select.currentIndexChanged.connect(self._select_evaluation_mode)
+        self.model_status_label = QLabel()
         self.collection_label = QLabel("준비됨 — 영역을 선택해 시작하세요")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         right_layout.addWidget(self.collection_label)
@@ -339,6 +346,8 @@ class MainWindow(QMainWindow):
         runtime_row.addWidget(self.state_label)
         runtime_row.addWidget(self.elapsed_label)
         runtime_row.addStretch(1)
+        runtime_row.addWidget(self.model_status_label)
+        runtime_row.addWidget(self.evaluation_mode_select)
         actions_row = QHBoxLayout()
         actions_row.setSpacing(4)
         actions_row.addWidget(self.region_button_top)
@@ -369,6 +378,8 @@ class MainWindow(QMainWindow):
         controller.operation_completed.connect(self._on_operation_completed)
         controller.error_raised.connect(self._show_error)
         controller.runtime_notice.connect(self._show_runtime_notice)
+        controller.evaluation_mode_changed.connect(self._show_evaluation_mode)
+        controller.model_status_changed.connect(self._show_model_status)
         controller.answer_event_received.connect(self._handle_answer_event)
 
         self._display_timer = QTimer(self)
@@ -387,6 +398,7 @@ class MainWindow(QMainWindow):
         self._stream_render_timer.setInterval(80)
         self._stream_render_timer.timeout.connect(self._render_streaming_answer)
         self._set_state(controller.state)
+        self._show_model_status(controller.model_status)
         self._update_buttons()
         for message in controller.startup_notices:
             self._show_runtime_notice(message)
@@ -447,6 +459,29 @@ class MainWindow(QMainWindow):
             self.controller.start_session(self._region, "default")
         except Exception as exc:
             self._show_error(str(exc))
+
+    @Slot(int)
+    def _select_evaluation_mode(self, _index: int) -> None:
+        try:
+            self.controller.set_evaluation_mode(self.evaluation_mode_select.currentData())
+        except (RuntimeError, ValueError) as exc:
+            self._show_evaluation_mode(self.controller.evaluation_mode)
+            self._show_error(str(exc))
+
+    @Slot(str)
+    def _show_evaluation_mode(self, mode: str) -> None:
+        with QSignalBlocker(self.evaluation_mode_select):
+            self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(mode))
+
+    @Slot(str)
+    def _show_model_status(self, status: str) -> None:
+        message = {
+            "pending": "모델 준비 대기",
+            "preparing": "모델 준비 중…",
+            "failed": "모델 준비 실패",
+        }.get(status, "")
+        self.model_status_label.setText(message)
+        self.model_status_label.setVisible(bool(message))
 
     @Slot()
     def _toggle_session(self) -> None:
@@ -940,6 +975,9 @@ class MainWindow(QMainWindow):
 
     def _update_buttons(self) -> None:
         state = self.controller.state
+        can_select_mode = self.controller.can_select_evaluation_mode
+        self.evaluation_mode_select.setEnabled(can_select_mode)
+        self.evaluation_mode_select.setToolTip("평가 모드" if can_select_mode else "현재 세션의 평가 모드")
         can_change_capture = state in (SessionState.IDLE, SessionState.PAUSED) and not self._busy
         self.region_button.setEnabled(can_change_capture)
         self.region_button_top.setEnabled(can_change_capture)

@@ -19,14 +19,16 @@ Recent-window Baseline은 Recent-window, Hovie, CLUE를 같은 강의와 질문�
 $env:CLUE_EVALUATION_MODE = 'recent_window'
 & .\.venv312\Scripts\python.exe -m desktop_app.main
 
-# CLUE 비교 세션은 별도 앱 프로세스에서 실행합니다.
+# 앱을 처음 열 때 CLUE Full을 선택하려면
 $env:CLUE_EVALUATION_MODE = 'full'
 & .\.venv312\Scripts\python.exe -m desktop_app.main
 ```
 
-프로젝트 루트의 `.env`에서도 지정할 수 있습니다. 프로세스 환경변수가 우선입니다. 앱이 시작할 때 모드를 선택하고 각 세션의 `metadata.db`에 고정합니다. Baseline에서는 시작 화면과 녹화 시작 후 상태 알림으로 모드를 확인할 수 있습니다. 기능 리허설에서는 `CLUE_FAKE_LLM=1`을 사용할 수 있습니다. 실측에서는 실제 API 키를 앱 설정에 입력하고 Fake LLM 설정을 해제합니다.
+프로젝트 루트의 `.env`에서도 초기 모드를 지정할 수 있습니다. 프로세스 환경변수가 우선입니다. 앱 상단 평가 모드 메뉴에서 대기 중인 앱의 `CLUE Full`과 `Recent-window`를 바꿀 수 있습니다. 녹화 시작을 누르면 선택한 모드를 종료 시까지 고정하고 각 세션의 `metadata.db`에 기록합니다. 기능 리허설에서는 `CLUE_FAKE_LLM=1`을 사용할 수 있습니다. 실측에서는 실제 API 키를 앱 설정에 입력하고 Fake LLM 설정을 해제합니다.
 
-각 세션에서 같은 강의 파일, 재생 위치와 시점, 재생 속도, 캡처 창 또는 영역, 질문 본문을 사용합니다. 수집이 시작된 뒤 강의를 재생하고 강의의 재생 시각을 기준으로 질문합니다. 공통 세션 시계에는 앱 초기화 시간이 포함될 수 있으며 일시정지 시간은 제외됩니다. Baseline의 30초, 10장, 5쌍은 고정입니다. Full 전용 `CLUE_MAX_FRAMES`, `CLUE_RECENT_WINDOW_MS`, 분류기·RAG 설정은 Baseline 선택에 영향을 주지 않습니다.
+창이 표시되면 선택한 모드의 모델 가중치를 백그라운드에서 준비합니다. Whisper는 두 모드에서 공유하고, 화면 분류와 RAG 모델은 Full에 필요할 때 준비합니다. 준비 중에도 캡처 영역을 선택할 수 있습니다. 녹화를 먼저 누르면 준비가 끝난 뒤 수집을 시작합니다. 화면 크기에 맞춘 Full 분류기 워밍업과 WASAPI 장치 열기는 녹화 시작 단계에서 진행됩니다.
+
+각 세션에서 같은 강의 파일, 재생 위치와 시점, 재생 속도, 캡처 창 또는 영역, 질문 본문을 사용합니다. 수집이 시작된 뒤 강의를 재생하고 강의의 재생 시각을 기준으로 질문합니다. 공통 세션 시계는 사전 모델 준비가 끝난 뒤 수집 직전에 시작하며 일시정지 시간은 제외됩니다. Baseline의 30초, 10장, 5쌍은 고정입니다. Full 전용 `CLUE_MAX_FRAMES`, `CLUE_RECENT_WINDOW_MS`, 분류기·RAG 설정은 Baseline 선택에 영향을 주지 않습니다.
 
 ## 컷오프와 샘플링
 

@@ -61,6 +61,8 @@ class FrameProcessor(FrameProcessorAPI):
             self._comparator = SSIMComparator(group, comparison_max_side, representative_threshold=representative)
         self._backend = backend if backend is not None else MSSCapture()
         self._classifier_factory = classifier_factory or PlusLClassifier
+        self._classifier: FrameClassifier | None = None
+        self._warmed_size: tuple[int, int] | None = None
         self._interval = interval_s
         self._queue_timeout = queue_timeout_s
         self._jpeg_quality = jpeg_quality
@@ -96,6 +98,31 @@ class FrameProcessor(FrameProcessorAPI):
         with self._cv:
             return self._cv.wait_for(lambda: not self._periodic_busy, timeout) and self._fault is None
 
+    def prepare_model(self, region: CaptureRegion | None = None) -> None:
+        """Load the classifier independently of the capture region and session."""
+        if self._store_every_frame:
+            return
+        with self._cv:
+            if self._pipeline is not None:
+                raise RuntimeError("stop the frame session before preparing its model")
+            try:
+                if self._classifier is None:
+                    classifier = self._classifier_factory()
+                    prepare = getattr(classifier, "prepare", None)
+                    if callable(prepare):
+                        prepare()
+                    self._classifier = classifier
+                if region is not None:
+                    size = (region.width, region.height)
+                    warm_up = getattr(self._classifier, "warm_up", None)
+                    if size != self._warmed_size and callable(warm_up):
+                        warm_up(*size)
+                        self._warmed_size = size
+            except Exception:
+                self._classifier = None
+                self._warmed_size = None
+                raise
+
     @property
     def pending_record(self) -> FrameRecord | None:
         """Read-only diagnostic; never publish this manually (retry via lifecycle)."""
@@ -128,12 +155,12 @@ class FrameProcessor(FrameProcessorAPI):
                     self._pipeline = RecentWindowCapture(session_id, self._region, clock, self._backend, store)
                 else:
                     try:
-                        classifier = self._initialize_classifier(self._region)
+                        self.prepare_model(self._region)
                     except Exception as exc:
                         raise FrameProcessingError("PROCESSING_FAILED",
                                                    f"frame classifier initialization failed: {exc}") from exc
                     self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
-                                                   store, self._comparator, classifier)
+                                                   store, self._comparator, self._classifier)
                 self._queue, self._on_error = output_queue, on_error
                 self._running, self._closing, self._prepared = True, False, False
                 self._fault = self._pending = None
@@ -143,13 +170,6 @@ class FrameProcessor(FrameProcessorAPI):
         except FrameProcessingError as error:
             self._report(error, session_id, on_error)
             raise
-
-    def _initialize_classifier(self, region: CaptureRegion) -> FrameClassifier:
-        classifier = self._classifier_factory()
-        warm_up = getattr(classifier, "warm_up", None)
-        if callable(warm_up):
-            warm_up(region.width, region.height)
-        return classifier
 
     def pause(self) -> None:
         with self._cv:
@@ -268,6 +288,9 @@ class FrameProcessor(FrameProcessorAPI):
         # Called under the Condition; fatal faults dominate a queue saturation.
         if self._fault is None or self._fault.code == "QUEUE_FULL":
             self._fault = error
+        if error.code == "PROCESSING_FAILED":
+            self._classifier = None
+            self._warmed_size = None
         self._running = self._prepared = False
 
     def _report(self, error: FrameProcessingError, session_id: str,

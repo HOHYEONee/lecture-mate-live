@@ -14,6 +14,8 @@ class RuntimeTests(unittest.TestCase):
             patch("frame_processing.classification.PlusLClassifier") as factory,
         ):
             classifier = runtime.AutoFrameClassifier(notice)
+            classifier.prepare()
+            factory.return_value.warm_up.assert_not_called()
             classifier.warm_up(160, 120)
             factory.assert_called_once_with("gpu:2")
             factory.return_value.warm_up.assert_called_once_with(160, 120)

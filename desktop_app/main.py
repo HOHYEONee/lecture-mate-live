@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QThreadPool, QTimer
 from PySide6.QtWidgets import QApplication
 
 from .controller import production_controller
@@ -37,6 +37,7 @@ def main() -> int:
     controller = production_controller()
     window = MainWindow(controller)
     window.show()
+    QTimer.singleShot(0, controller.prepare_models)
 
     def report_hardware() -> None:
         inventory = hardware_inventory()
@@ -48,11 +49,16 @@ def main() -> int:
             controller.runtime_notice.emit(f"{gpu['name']} · 드라이버 {gpu['driver']}{memory}")
         if not inventory["nvidia"]:
             adapters = ", ".join(adapter["Name"] for adapter in inventory["adapters"] if adapter.get("Name"))
-            controller.runtime_notice.emit(f"{adapters or '그래픽 장치 정보 없음'} · 세션 시작 시 CUDA 호환성을 확인합니다.")
+            controller.runtime_notice.emit(adapters or "그래픽 장치 정보 없음")
 
+    hardware_pool = QThreadPool()
     hardware_worker = FunctionWorker("hardware", report_hardware)
-    QThreadPool.globalInstance().start(hardware_worker)
-    return app.exec()
+    hardware_pool.start(hardware_worker)
+    try:
+        return app.exec()
+    finally:
+        controller.finish_background_work()
+        hardware_pool.waitForDone()
 
 
 if __name__ == "__main__":
