@@ -5,7 +5,7 @@ from dataclasses import asdict
 from .llm import FakeLLM, OpenAIClient, Usage
 
 
-PRICING_SOURCE = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing"
 PRICING_DATE = "2026-12-06"
 
 
@@ -40,7 +40,7 @@ def capture_attempt(llm, stream, error_code: str | None) -> dict:
 
 
 def _standard_cost(model: str | None, tier: str | None, usage: Usage) -> float | None:
-    if model != "gpt-6.1-sol" or tier != "default":
+    if model not in {"gpt-6.1-sol", "gpt-6.2-sol"} or tier != "default":
         return None
     cached, written = usage.cached_input_tokens, usage.cache_write_tokens
     counts = (cached, written, usage.input_tokens, usage.output_tokens)

@@ -55,7 +55,7 @@ $env:CLUE_EVALUATION_MODE = 'full'
 
 원본은 기존 `metadata.db`에 남습니다. `session_evaluation`은 세션 전략·설정을, `answers.evaluation`은 질문별 설정과 API 호출 단위 사용량을 기록합니다. 기존 질문 스냅샷 컬럼은 정수 제약을 유지하며 Baseline에서는 `-1`을 사용합니다. 내보내기에서는 빈 값으로 표시합니다. Baseline 프레임 분류의 저장 표식 `Unclassified`도 보고서에서 빈 값으로 나오며 분류 분포에는 포함되지 않습니다.
 
-입력·출력 토큰은 실제 API usage를 합산합니다. 재시도 중 일부의 usage가 없으면 질문 합계는 비워 두고 알려진 시도별 usage를 남깁니다. 실제 API 비용은 확인된 공개 OpenAI Standard `gpt-6.1-sol` 요청의 usage와 2026-12-06 단가를 적용합니다. 캐시 읽기·쓰기, 12시간 쓰기 및 272K 입력 토큰 초과에 대한 요율을 적용합니다. 금액은 USD 단가로 계산한 값이며 청구서와 대조할 수 있습니다. 모델·서비스 티어·캐시 내역이 확인되지 않으면 비용은 비워 둡니다. Fake LLM 응답의 토큰이나 비용은 실측 열에 기록하지 않습니다. [모델 단가](https://developers.openai.com/api/docs/models/gpt-6.1-sol) · [Responses usage](https://developers.openai.com/api/reference/resources/responses/methods/create)
+입력·출력 토큰은 실제 API usage를 합산합니다. 재시도 중 일부의 usage가 없으면 질문 합계는 비워 두고 알려진 시도별 usage를 남깁니다. 기본 모델 `gpt-6.2-sol`과 모델을 재정의한 `gpt-6.1-sol`은 확인된 공개 OpenAI Standard 요청의 usage와 2026-12-06 단가로 비용을 계산합니다. 캐시 읽기·쓰기, 12시간 쓰기 및 272K 입력 토큰 초과에 대한 요율을 적용합니다. 금액은 USD 단가로 계산한 값이며 청구서와 대조할 수 있습니다. 모델·서비스 티어·캐시 내역이 확인되지 않으면 비용은 비워 둡니다. Fake LLM 응답의 토큰이나 비용은 실측 열에 기록하지 않습니다. [모델 단가](https://developers.openai.com/api/docs/pricing) · [Responses usage](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ## 테스트와 통합 지점
 

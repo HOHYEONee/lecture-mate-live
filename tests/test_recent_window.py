@@ -295,7 +295,7 @@ class BaselineServiceTests(unittest.TestCase):
             usage = SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens,
                                     input_tokens_details=SimpleNamespace(**details))
             return SimpleNamespace(type=kind, response=SimpleNamespace(
-                id=kind, model="gpt-6.1-sol", service_tier="default", usage=usage))
+                id=kind, model="gpt-6.2-sol", service_tier="default", usage=usage))
 
         def disconnected_with_usage():
             yield response("response.in_progress", 200, 0, cached_tokens=0, cache_write_tokens=0)
@@ -307,7 +307,7 @@ class BaselineServiceTests(unittest.TestCase):
         ]
         create = Mock(side_effect=[disconnected_with_usage(), iter(completed),
                                    ConnectionError("no usage"), iter(completed)])
-        llm = OpenAIClient(model="gpt-6.1-sol", reasoning_effort="low", client=SimpleNamespace(
+        llm = OpenAIClient(model="gpt-6.2-sol", reasoning_effort="low", client=SimpleNamespace(
             base_url=SimpleNamespace(host="api.openai.com"), responses=SimpleNamespace(create=create)))
         service = self.start(llm)
         with patch("context_qa.service.RETRY_DELAY_S", 0):

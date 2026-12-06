@@ -11,8 +11,8 @@
 | UI 개발·테스트 (`FakeLLM`) | 표준 라이브러리만 |
 | 실제 GPT 답변 | `openai==3.49.0`, 환경변수 `OPENAI_API_KEY` |
 | 과거 질문 검색 (실제 임베딩) | `sentence-transformers` (11/23 확인: 6.3.0, torch 2.15.0). 없으면 키워드 위주 대체 검색으로 동작 |
-| 데모 추천 모델 | `CLUE_MODEL=gpt-6.1-sol`, `CLUE_REASONING_EFFORT=medium` (11/23 비교: 첫 답변 2.6~3.1초, 후속 질문 연결이 `gpt-6-luna`보다 정확) |
-| 모델 변경 (선택) | 환경변수 `CLUE_MODEL` (기본 `gpt-6.1-sol`, 개발용 권장 `gpt-6-luna`), `CLUE_REASONING_EFFORT` (`low`·`medium`·`high`·`xhigh`·`max`, 미설정 시 모델 기본값) |
+| 기본 API 모델 | `gpt-6.2-sol` |
+| 모델 변경 (선택) | 환경변수 `CLUE_MODEL` (개발용 권장 `gpt-6-luna`), `CLUE_REASONING_EFFORT` (`low`·`medium`·`high`·`xhigh`·`max`, 미설정 시 모델 기본값) |
 | 지연·비용 조절 (선택) | `CLUE_IMAGE_DETAIL` (`auto`·`low`·`high`, 기본 `auto`), `CLUE_MAX_FRAMES` (스냅샷 외 이미지 수, 기본 8), `CLUE_RECENT_WINDOW_MS` (최근 전사 범위, 기본 600000), `CLUE_MAX_OUTPUT_TOKENS` (기본 없음), `CLUE_TIMEOUT_S` (API 요청 제한 시간, 기본 60) |
 
 첫 조각이 오기 전 일시 오류(429, 5xx, 연결·시간 초과)는 1초 뒤 한 번 다시 요청합니다. 재시도 횟수와 과거 검색 시간은 `answers.retries`, `answers.rag_search_ms`에 남고 `show_answers`에서 볼 수 있습니다.
@@ -210,7 +210,7 @@ FakeLLM(
 
 # 영상을 보지 않고 특정 시점에서 질문 (연속 질문은 --question 반복)
 .\.venv\Scripts\python.exe -m scripts.offline_replay --transcript-file <클로바노트 전사.txt> --video <강의 영상.mp4> --at 14:00 `
-    --question "아까 ...는 뭐였지?" --question "그럼 ...는?" [--rag hybrid|fake|none] [--fake-llm] [--model gpt-6.1-sol --effort medium]
+    --question "아까 ...는 뭐였지?" --question "그럼 ...는?" [--rag hybrid|fake|none] [--fake-llm] [--model gpt-6.2-sol --effort medium]
 ```
 
 - `demo_context_qa`의 전사 파일은 한 줄에 `[mm:ss] 텍스트` 형식입니다. `live_session`·`offline_replay`의 `--transcript-file`은 클로바노트 내보내기 txt(`참석자 N MM:SS` 머리줄) 형식입니다.
@@ -244,5 +244,5 @@ FakeLLM(
 - **과거 검색이 비는 경우:** 전사는 약 500자 또는 60초가 쌓여야 검색 청크가 됩니다. 강의 시작 직후에는 과거 질문이 일반 질문처럼 처리됩니다.
 - **용어 차이:** 전사가 "레지턴트 팩터"처럼 음성 인식된 표기라, 질문을 "latent factor"로 하면 다른 구간을 찾을 수 있습니다. 데모 질문은 강의에서 실제로 말한 표현을 쓰는 편이 안정적입니다.
 - **답변 중 입력 막기:** 생성 중 새 질문은 `busy`로 거절됩니다.
-- **후속 질문 연결:** `gpt-6-luna`는 후속 질문에도 새 대화 태그를 붙이는 경우가 많았습니다. 연속 대화를 보여 주려면 `gpt-6.1-sol`(medium)을 쓰세요.
+- **후속 질문 연결:** 11월 23일 비교에서 `gpt-6.1-sol`(medium)은 첫 답변이 2.6~3.1초였으며 `gpt-6-luna`보다 후속 질문을 이전 대화에 더 정확히 연결했습니다.
 - **입력 토큰:** 대부분 원본 해상도 화면 이미지입니다. 비용을 줄이려면 `CLUE_IMAGE_DETAIL=low`나 `CLUE_MAX_FRAMES`를 줄이세요(글자 인식 품질은 미측정).
