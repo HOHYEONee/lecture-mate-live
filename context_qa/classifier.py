@@ -147,7 +147,13 @@ OVERVIEW_SCOPES = (
 
 SUMMARY_REQUEST = r"(?:정리|요약)\s*(?:해|좀|부탁|하면)"
 
+DEICTIC_VISUAL = (
+    r"(?<!\S)(?:이|위|아래)\s*(?:수식|식|표|행렬|그래프|코드)"
+    r"(?=$|[\s?.,!]|에서|에|이|은|는|을|를|의|으로|도|만|처럼|과|와|이랑|랑)"
+)
+
 _PAST = re.compile("|".join(PAST_PATTERNS))
+_DEICTIC_VISUAL = re.compile(DEICTIC_VISUAL)
 _OVERVIEW_DIRECT = re.compile("|".join(OVERVIEW_DIRECT))
 _OVERVIEW_SCOPE = re.compile("|".join(OVERVIEW_SCOPES))
 _SUMMARY_REQUEST = re.compile(SUMMARY_REQUEST)
@@ -168,7 +174,8 @@ def classify(text: str) -> QuestionType:
             return QuestionType.DISPUTE_LECTURE
     elif has(CONTRADICTION_CUES):
         return QuestionType.DISPUTE_ANSWER
-    visual = has(VISUAL_NOUNS)
+    deictic_visual = _DEICTIC_VISUAL.search(normalized) is not None
+    visual = has(VISUAL_NOUNS) or deictic_visual
     if visual and _STRONG_DEICTIC.search(normalized):
         return QuestionType.CURRENT_VISUAL
     if _OVERVIEW_DIRECT.search(normalized) or (
@@ -177,6 +184,6 @@ def classify(text: str) -> QuestionType:
         return QuestionType.OVERVIEW
     if has(PAST_CUES) or _PAST.search(normalized):
         return QuestionType.PAST_VISUAL if visual else QuestionType.PAST
-    if visual and has(DEICTIC_CUES):
+    if deictic_visual or (visual and has(DEICTIC_CUES)):
         return QuestionType.CURRENT_VISUAL
     return QuestionType.GENERAL
