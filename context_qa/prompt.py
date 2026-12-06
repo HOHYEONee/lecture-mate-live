@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from interface_spec.contracts import FrameSource, QuestionRequest, TranscriptSegment
 
-from .llm import ContentPart, ImagePart, LLMRequest, TextPart
+from .llm import ContentPart, ImagePart, LLMRequest, TextPart, env_choice, env_flag
 from .selector import ContextSelection
 
 INSTRUCTIONS = """당신은 온라인 강의를 듣는 학생을 돕는 학습 파트너입니다.
@@ -40,6 +40,20 @@ OVERVIEW_RULE = """
 - 강의 전체를 묻는 질문은 강의 처음부터 질문 시점까지 '강의 전체 전사'의 구간 순서대로 다룹니다.
 - 이전 대화의 정리를 근거로 삼지 않고, 강의 전사와 화면을 근거로 씁니다."""
 
+PLAIN_MATH_RULE = """
+
+수식 표기 규칙:
+- 수식은 LaTeX 대신 Σ, ×, ᵀ, ² 같은 일반 기호로 씁니다.
+- 답변 첫 줄에 #로 시작하는 제목을 쓰지 않습니다."""
+
+TIME_STYLES = ("absolute", "relative", "collected")
+CITE_ABSOLUTE = '"강의에서 [mm:ss]경에"'
+CITE_BY_STYLE = {
+    "absolute": CITE_ABSOLUTE,
+    "relative": '"강의에서 약 N분 전에"',
+    "collected": '"수집 시작 후 [mm:ss]경에"',
+}
+
 QA_SUMMARY_CHARS = 400
 
 
@@ -59,8 +73,19 @@ def build_prompt(
     request: QuestionRequest,
     selection: ContextSelection,
     session_dir: str | Path,
+    *,
+    time_style: str | None = None,
+    plain_math: bool | None = None,
 ) -> PromptBundle:
     session_dir = Path(session_dir)
+    style = time_style or env_choice("CLUE_TIME_STYLE", TIME_STYLES, "absolute")
+    plain = env_flag("CLUE_PLAIN_MATH") if plain_math is None else plain_math
+
+    def stamp(ms: int) -> str:
+        if style != "relative":
+            return format_ms(ms)
+        minutes = round((request.submitted_ms - ms) / 60_000)
+        return f"약 {minutes}분 전" if minutes >= 1 else "1분 이내"
     parts: list[ContentPart] = []
     frame_ids: list[str] = []
     segment_ids: list[str] = []
@@ -68,7 +93,7 @@ def build_prompt(
     def add_image(label: str, frame_id: str, image_path: str, timestamp_ms: int, suffix: str = "") -> None:
         if frame_id in frame_ids:
             return
-        head = f"[{label}, {format_ms(timestamp_ms)}{suffix}]"
+        head = f"[{label}, {stamp(timestamp_ms)}{suffix}]"
         path = _resolve(session_dir, image_path)
         if path is None:
             parts.append(TextPart(f"{head} (이미지 없음)"))
@@ -79,7 +104,7 @@ def build_prompt(
 
     if selection.overview_bins:
         blocks = [
-            f"[구간 {i}: {format_ms(b.start_ms)}~{format_ms(b.end_ms)}]\n" + _transcript_lines(b.segments)
+            f"[구간 {i}: {stamp(b.start_ms)}~{stamp(b.end_ms)}]\n" + _transcript_lines(b.segments, stamp)
             for i, b in enumerate(selection.overview_bins, 1)
         ]
         parts.append(TextPart("## 강의 전체 전사 (구간별 발췌)\n" + "\n\n".join(blocks)))
@@ -87,8 +112,8 @@ def build_prompt(
     elif selection.t_star_ms is not None and selection.past_transcripts:
         parts.append(
             TextPart(
-                f"## 관련 과거 전사 ({format_ms(selection.t_star_ms)} 전후)\n"
-                + _transcript_lines(selection.past_transcripts)
+                f"## 관련 과거 전사 ({stamp(selection.t_star_ms)} 전후)\n"
+                + _transcript_lines(selection.past_transcripts, stamp)
             )
         )
         segment_ids.extend(s.segment_id for s in selection.past_transcripts)
@@ -96,7 +121,7 @@ def build_prompt(
         add_image("과거 대표 화면", frame.frame_id, frame.image_path, frame.first_timestamp_ms, f", {frame.frame_type.value}")
 
     if selection.recent_transcripts:
-        parts.append(TextPart("## 최근 강의 전사\n" + _transcript_lines(selection.recent_transcripts)))
+        parts.append(TextPart("## 최근 강의 전사\n" + _transcript_lines(selection.recent_transcripts, stamp)))
         segment_ids.extend(s.segment_id for s in selection.recent_transcripts)
     else:
         parts.append(TextPart("## 최근 강의 전사\n(확정된 전사 없음)"))
@@ -111,19 +136,24 @@ def build_prompt(
         lines = []
         for pair in selection.qa_history:
             tag = f"[대화 {pair.context_tag}] " if pair.context_tag is not None else ""
-            lines.append(f"{tag}[{format_ms(pair.submitted_ms)}] 질문: {pair.question.strip()}")
+            lines.append(f"{tag}[{stamp(pair.submitted_ms)}] 질문: {pair.question.strip()}")
             lines.append(f"답변: {_truncate(pair.answer.strip(), QA_SUMMARY_CHARS)}")
         parts.append(TextPart("## 이전 대화\n" + "\n".join(lines)))
 
     parts.append(
         TextPart(
-            f"## 학생 질문 (제출 시각 {format_ms(request.submitted_ms)})\n{request.text.strip()}\n\n"
+            f"## 학생 질문 ({'지금' if style == 'relative' else '제출 시각 ' + format_ms(request.submitted_ms)})\n"
+            f"{request.text.strip()}\n\n"
             f"(새 주제 번호: {selection.next_tag})"
         )
     )
     return PromptBundle(
         request=LLMRequest(
-            instructions=INSTRUCTIONS + OVERVIEW_RULE if selection.overview_bins else INSTRUCTIONS,
+            instructions=(
+                INSTRUCTIONS.replace(CITE_ABSOLUTE, CITE_BY_STYLE[style])
+                + (PLAIN_MATH_RULE if plain else "")
+                + (OVERVIEW_RULE if selection.overview_bins else "")
+            ),
             parts=tuple(parts),
         ),
         frame_ids=tuple(frame_ids),
@@ -131,8 +161,8 @@ def build_prompt(
     )
 
 
-def _transcript_lines(segments: Sequence[TranscriptSegment]) -> str:
-    return "\n".join(f"[{format_ms(s.start_ms)}] {s.text.strip()}" for s in segments)
+def _transcript_lines(segments: Sequence[TranscriptSegment], stamp: Callable[[int], str] = format_ms) -> str:
+    return "\n".join(f"[{stamp(s.start_ms)}] {s.text.strip()}" for s in segments)
 
 
 def _truncate(text: str, limit: int) -> str:

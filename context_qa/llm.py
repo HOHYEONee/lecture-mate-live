@@ -70,6 +70,15 @@ def env_int(name: str, default: int | None) -> int | None:
     return value if value > 0 else default
 
 
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw if raw in choices else default
+
+
 def _openai_api_key() -> str:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
