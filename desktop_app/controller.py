@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from importlib.util import find_spec
 import logging
@@ -500,26 +501,29 @@ class DesktopController(QObject):
             raise RuntimeError("questions require a running session")
         if self._active_question_id != question_id:
             raise RuntimeError("question is not the active draft")
-        submitted_ns = None
-        submit_frame = None
-        if self._evaluation_mode == RECENT_WINDOW:
-            submitted_ns = self._session.clock.now_ns()
-            submitted_ms = submitted_ns // 1_000_000
-        else:
-            submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
-            submitted_ms = self._session.clock.now_ms()
-        request = QuestionRequest(
-            session_id=self._session.session_id,
-            question_id=question_id,
-            text=text,
-            input_started_ms=draft.input_started_ms,
-            submitted_ms=submitted_ms,
-            input_frame=draft.input_frame,
-            submit_frame=submit_frame,
-            submitted_ns=submitted_ns,
-        )
-        self._question_drafts.pop(question_id, None)
-        self.context_qa.ask_async(request)
+        recent_window = self._evaluation_mode == RECENT_WINDOW
+        boundary = self.context_qa.recent_window_submission() if recent_window else nullcontext()
+        with boundary:
+            submitted_ns = None
+            submit_frame = None
+            if recent_window:
+                submitted_ns = self._session.clock.now_ns()
+                submitted_ms = submitted_ns // 1_000_000
+            else:
+                submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
+                submitted_ms = self._session.clock.now_ms()
+            request = QuestionRequest(
+                session_id=self._session.session_id,
+                question_id=question_id,
+                text=text,
+                input_started_ms=draft.input_started_ms,
+                submitted_ms=submitted_ms,
+                input_frame=draft.input_frame,
+                submit_frame=submit_frame,
+                submitted_ns=submitted_ns,
+            )
+            self._question_drafts.pop(question_id, None)
+            self.context_qa.ask_async(request)
 
     def cancel_question(self, question_id: str) -> None:
         self.context_qa.cancel_question(question_id)

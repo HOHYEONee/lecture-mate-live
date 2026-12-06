@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import sqlite3
 import threading
 import time
@@ -28,7 +29,8 @@ from .classifier import classify
 from .evaluation import PRICING_DATE, PRICING_SOURCE, capture_attempt, model_settings, total_cost, total_usage
 from .llm import LLMClient, LLMError, LLMStream, OpenAIClient, Usage, env_int
 from .prompt import PromptBundle, build_prompt
-from .recent_window import FRAME_WINDOW_MS, MAX_FRAMES, MODE, QA_PAIRS, select_recent_window
+from .recent_window import FRAME_WINDOW_MS, MAX_FRAMES, MODE, QA_PAIRS
+from .recent_window_store import PendingFrameWindow, RecentWindowStore
 from .selector import ContextSelection, select
 from .store import ContextStore
 from .tagfilter import TagFilter
@@ -53,6 +55,7 @@ class _QuestionTask:
     rag_search_ms: int | None = None
     retries: int = 0
     store: ContextStore | None = None
+    frame_window: PendingFrameWindow | None = None
     bundle: PromptBundle | None = None
     settings: dict = field(default_factory=dict)
     attempts: list[dict] = field(default_factory=list)
@@ -127,7 +130,8 @@ class ContextQAService:
             raise RuntimeError("context_qa service already started")
         self._session_id = session_id
         self._session_dir = Path(session_dir)
-        store = ContextStore(session_id, self._session_dir / "metadata.db")
+        store = (RecentWindowStore(session_id, self._session_dir) if self._strategy == MODE
+                 else ContextStore(session_id, self._session_dir / "metadata.db"))
         try:
             settings = {
                 "llm": model_settings(self._llm), "llm_max_attempts": LLM_ATTEMPTS,
@@ -162,6 +166,15 @@ class ContextQAService:
                 self._session_settings.setdefault("capture_regions", []).append(capture_region_change)
             self._store.set_evaluation(self._strategy, self._session_settings)
 
+    @contextmanager
+    def recent_window_submission(self):
+        with self._qa_lock:
+            store = self._store
+            if not isinstance(store, RecentWindowStore):
+                raise RuntimeError("Recent-window capture is not running")
+            with store.submission_boundary():
+                yield
+
     def ask_async(self, request: QuestionRequest) -> None:
         task = _QuestionTask(request)
         with self._qa_lock:
@@ -178,8 +191,10 @@ class ContextQAService:
                 task.done = True
                 self._emit(_failed(task, *reason))
                 return
-            self._active = task
             task.store = self._store
+            if isinstance(task.store, RecentWindowStore):
+                task.frame_window = task.store.reserve_window(request)
+            self._active = task
             self._tasks.add(task)
             self.last_usage = None
             self._qa_thread = threading.Thread(
@@ -326,7 +341,14 @@ class ContextQAService:
                 if request.input_frame is not None:
                     raise LLMError("unexpected_snapshots", "Recent-window expects periodic frames only")
                 self._wait_for_ingest(task, queue)
-                selection = select_recent_window(request, store)
+                if task.done:
+                    return
+                assert isinstance(store, RecentWindowStore) and task.frame_window is not None
+                try:
+                    selection = store.prepare_question(request, task.frame_window)
+                finally:
+                    store.release_window(task.frame_window)
+                    task.frame_window = None
             else:
                 selection = select(
                     request, question_type, store, self.rag, max_frames=self._max_frames,
@@ -418,6 +440,8 @@ class ContextQAService:
         except Exception as exc:
             self._finish(task, _failed(task, "internal_error", f"{type(exc).__name__}: {exc}"))
         finally:
+            if isinstance(task.store, RecentWindowStore) and task.frame_window is not None:
+                task.store.release_window(task.frame_window)
             self._finish(task, None)
             if task.registered and task.terminal is not None and not isinstance(task.terminal, AnswerResult):
                 self._record(task, task.terminal)

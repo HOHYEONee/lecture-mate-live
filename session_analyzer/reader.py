@@ -19,6 +19,13 @@ COLUMNS = {
     "session_evaluation": "session_id strategy settings",
 }
 
+OPTIONAL_COLUMNS = {
+    "question_frames": COLUMNS["frames"],
+    "recent_window_storage": (
+        "session_id captured evicted retained retained_bytes last_capture_seq first_timestamp_ms last_timestamp_ms"
+    ),
+}
+
 
 def _signature(paths: list[Path]) -> tuple:
     return tuple((p.stat().st_size, p.stat().st_mtime_ns) if p.exists() else None for p in paths)
@@ -71,7 +78,8 @@ def read_session(folder: Path, session_id: str | None = None) -> dict:
     tables, schema, warnings = {}, {}, []
     with snapshot(db) as conn:
         available = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, names in COLUMNS.items():
+        optional = {table: names for table, names in OPTIONAL_COLUMNS.items() if table in available}
+        for table, names in (COLUMNS | optional).items():
             wanted = names.split()
             if table not in available:
                 tables[table], schema[table] = [], []

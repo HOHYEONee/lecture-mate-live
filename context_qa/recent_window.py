@@ -11,12 +11,16 @@ MAX_FRAMES = 10
 QA_PAIRS = 5
 
 
-def select_recent_window(request: QuestionRequest, store: ContextStore) -> ContextSelection:
+def frame_window(request: QuestionRequest) -> tuple[int, int]:
+    end_ns = request.submitted_ns if request.submitted_ns is not None else request.submitted_ms * 1_000_000
+    return max(0, end_ns - FRAME_WINDOW_MS * 1_000_000), end_ns
+
+
+def select_recent_window(request: QuestionRequest, store: ContextStore, *,
+                         frames: tuple[StoredFrame, ...] | None = None) -> ContextSelection:
     until = request.submitted_ms
-    end_ns = request.submitted_ns if request.submitted_ns is not None else until * 1_000_000
-    frames = store.representative_frames_between(
-        None, until, window_ns=(max(0, end_ns - FRAME_WINDOW_MS * 1_000_000), end_ns),
-    )
+    if frames is None:
+        frames = store.representative_frames_between(None, until, window_ns=frame_window(request))
     return ContextSelection(
         question_type=None,
         snapshots=(),

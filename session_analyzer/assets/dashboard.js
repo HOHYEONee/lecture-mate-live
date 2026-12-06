@@ -122,8 +122,12 @@
       <div class="divider"></div><h3>주변 질문 <small>±30초</small></h3>${questions.length?questions.map((q)=>`<button class="question-card" data-question="${esc(q.question_id)}"><div class="q-head">${clock(q.submitted_ms)} ${badge(q.question_type||"유형 미기록")}</div><div class="q-text">${esc(q.text)}</div>${status(q)}</button>`).join(""):empty("주변 질문 기록이 없습니다.")}`;
   }
   function renderOverview(){
+    const frameMetrics=S.periodic_retained!=null?retentionMetrics():
+      metric("정기 프레임 관측",n(S.periodic_observations),"회","frame_history · periodic")+
+      metric("저장된 정기 대표 프레임",n(S.periodic_frames),"장",`질문 스냅샷 ${n((S.snapshot_start??0)+(S.snapshot_submit??0))}장 별도`)+
+      metric("정기 프레임 저장 감소율",n(S.storage_reduction_pct,1),"%","질문 스냅샷 제외",true);
     $("overview").innerHTML=heading("하나의 시간축, 연결된 강의 맥락","화면 관측부터 질문 응답까지, 세션에 남은 기록을 함께 살펴봅니다.","01")+
-      `<div class="metrics">${metric("정기 프레임 관측",n(S.periodic_observations),"회","frame_history · periodic")}${metric("저장된 정기 대표 프레임",n(S.periodic_frames),"장",`질문 스냅샷 ${n((S.snapshot_start??0)+(S.snapshot_submit??0))}장 별도`)}${metric("정기 프레임 저장 감소율",n(S.storage_reduction_pct,1),"%","질문 스냅샷 제외",true)}${metric("전사된 발화",n(S.transcript_count),"개",`RAG 청크 ${n(S.chunk_count)}개`)}${metric("질문 / 정상 완료",`${n(S.question_count)} / ${n(S.statuses.completed??0)}`,"","완료·취소·실패 분리 집계")}${metric("전체 응답 중앙값",n(S.completed_total_ms.median==null?null:S.completed_total_ms.median/1000,2),"초",`첫 텍스트 ${seconds(S.completed_first_ms.median)} · 정상 완료만`)}</div>`+
+      `<div class="metrics">${frameMetrics}${metric("전사된 발화",n(S.transcript_count),"개",`RAG 청크 ${n(S.chunk_count)}개`)}${metric("질문 / 정상 완료",`${n(S.question_count)} / ${n(S.statuses.completed??0)}`,"","완료·취소·실패 분리 집계")}${metric("전체 응답 중앙값",n(S.completed_total_ms.median==null?null:S.completed_total_ms.median/1000,2),"초",`첫 텍스트 ${seconds(S.completed_first_ms.median)} · 정상 완료만`)}</div>`+
       panel("통합 세션 타임라인",`<div class="legend"><span>대표 프레임</span><span style="--dot:#44a38e">음성 전사</span><span style="--dot:#9676d6">RAG 청크</span><span style="--dot:#d09a41">질문 시작 / 제출</span></div><div id="overview-timeline"></div>`,"공통 세션 시계 · 일시정지 제외")+
       `<div class="grid2"><div class="panel"><div class="panel-head"><h3>화면과 설명의 연결</h3><small>frame_history 기준</small></div><div id="overview-frame"></div></div><div class="panel" id="overview-nearby"></div></div>`+
       panel("기록의 범위",kv([["평가 전략",esc(S.evaluation_strategy)],["관측 데이터 범위",`${clock(S.observed_range.start_ms)} ~ ${clock(S.observed_range.end_ms)}`],["기록된 LLM 모델",esc(S.models.join(", ")||"미기록")],["데이터 진단",`${D.warnings.length}건`]])+
@@ -144,11 +148,22 @@
     const events=[...g.changes.map((x)=>({...x,start_ms:x.timestamp_ms,end_ms:null})),...g.reuse_intervals.map((x)=>({...x,decision:"reused"}))].sort((a,b)=>(a.start_ms??0)-(b.start_ms??0));
     paged("group-events",events,(rows)=>table(["관측 / 시작","다음 관측","판정","대표 프레임"],rows.map((r)=>row([clock(r.start_ms,true),r.decision==="reused"?clock(r.end_ms,true):"—",esc(r.decision),`<span class="mono">${esc(r.frame_id)}</span>`]))),25);
   }
+  function retentionMetrics(){
+    return metric("누적 일반 캡처",n(S.periodic_captured_total),"장")+
+      metric("삭제된 일반 프레임",n(S.periodic_evicted_total),"장","오래된 순서대로 삭제")+
+      metric("현재 일반 프레임",n(S.periodic_retained),"장",bytes(S.periodic_retained_bytes))+
+      metric("실제 JPEG 저장 용량",bytes(S.jpeg_bytes),"",`질문 근거 ${n(S.jpeg_question_evidence_count)}장 · ${bytes(S.jpeg_question_evidence_bytes)} 포함`);
+  }
   function renderFrames(){
     if(baseline){
-      $("frames").innerHTML=heading("Recent-window 정기 캡처","주기마다 저장한 프레임과 저장 용량을 확인합니다.","02")+
-        `<div class="metrics">${metric("정기 관측",n(S.periodic_observations),"회")}${metric("저장된 정기 프레임",n(S.periodic_frames),"장")}${metric("JPEG 저장 용량",bytes(S.jpeg_bytes))}</div>`+
-        panel("정기 캡처 이미지",'<div class="filters" id="gallery-filters"></div><div id="frame-gallery"></div>');
+      const fifo=S.periodic_retained!=null;
+      const metrics=fifo?retentionMetrics():
+        metric("정기 관측",n(S.periodic_observations),"회")+
+        metric("저장된 정기 프레임",n(S.periodic_frames),"장")+
+        metric("JPEG 저장 용량",bytes(S.jpeg_bytes));
+      $("frames").innerHTML=heading("Recent-window 정기 캡처","보관 중인 프레임과 실제 저장 용량을 확인합니다.","02")+
+        `<div class="metrics">${metrics}</div>`+
+        panel(fifo?"보존 프레임과 질문 근거":"정기 캡처 이미지",'<div class="filters" id="gallery-filters"></div><div id="frame-gallery"></div>');
       renderGallery();
       return;
     }
