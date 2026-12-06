@@ -116,6 +116,14 @@ qa.start(session_id, session_dir, output_queue, on_answer_event, on_error)
 - 테스트: 이 모듈 125개. main과 프레임·음성·앱 브랜치를 합친 상태에서 전체 181개가 통과했습니다(11/23).
 - 다른 스크립트: `demo_context_qa`(이미지 2장 + 짧은 전사로 질문), `show_answers`(질문별 결과 표), `gen_db_doc`(DB 문서 생성).
 
+### 저장 세션 재질문 (`scripts/replay_session.py`)
+
+앱으로 녹화한 세션 폴더를 다시 수집하지 않고, 지금 코드로 질문을 다시 처리해 맥락 선택을 비교하는 도구입니다. 입력은 세션 폴더(`metadata.db`와 `frames/`)이고, `metadata.db`를 임시 폴더로 복사해서 쓰므로 원본은 바뀌지 않습니다. 질문은 DB의 `questions` 전체(`--only 17`, `--only Q17`, `--only 총정리`로 번호·문구 필터)와 `--ask "질문" --at mm:ss`로 넣은 임의 질문입니다. 각 질문은 원래 `submitted_ms` 이전 자료만으로 `classify → select → build_prompt`를 거치고, 이전 대화는 DB에 저장된 원래 답변을 씁니다. RAG는 DB에 저장된 청크와 임베딩을 그대로 복원하며(질문 임베딩에는 로컬 임베딩 모델 필요, 없으면 FakeEmbedder로 다시 색인하고 경고), 재정렬은 앱과 같이 `CLUE_USE_KO_RERANKER`를 따릅니다. 기본은 LLM을 부르지 않는 dry-run이고 `--llm`을 주면 실제 모델을 호출합니다. 출력은 `analysis/replay/<세션ID 앞 8자리>-<날짜시각>[-<label>].json`과 같은 이름의 `.md`이며, 질문마다 원래·현재 유형, RAG 실행 여부·검색어·검색 시간·t*·top hit, 과거·최근 전사 구간, 화면 수(과거/최근/스냅샷), 질문 시각 이후 자료 수, 프롬프트 글자·이미지 수, 원래 입력 토큰, `--expect-range 32:45-37:16`을 준 경우 그 구간 전사의 포함 비율, `--llm`이면 답변·첫 응답·전체 시간·토큰이 들어갑니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.replay_session --session <세션 폴더> --only 17 --expect-range 32:45-37:16 --label q15
+```
+
 ### 실측 (11/23, 추천 시스템 강의 약 15분)
 
 실제 프레임 모듈 + 클로바노트 전사 재생 + 실제 임베딩, `gpt-6-luna`로 질문 4개를 했습니다.
