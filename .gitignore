@@ -155,6 +155,7 @@ activemq-data/
 .envrc
 .venv
 .venv312/
+/.venv312.invalid-*/
 env/
 venv/
 ENV/

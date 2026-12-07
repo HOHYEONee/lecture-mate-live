@@ -10,15 +10,11 @@ CLUE는 강의 화면과 시스템 오디오를 수집합니다. 사용자가 �
 
 ## 시작 전
 
-1. Windows x64에 Python 3.12를 준비합니다. 프로젝트 루트에서 설치를 한 번 실행합니다. GPU를 쓸 수 있는지는 앱이 실제 워밍업으로 확인합니다.
+1. Windows x64에 Python 3.12와 Python Launcher를 준비하고 프로젝트 루트에서 **CLUE 실행.vbs**를 엽니다. 첫 실행에서 가상환경과 모델을 준비합니다. GPU를 쓸 수 있는지는 앱이 실제 워밍업으로 확인합니다.
 2. 실제 질의응답을 쓰려면 앱 도구 모음에서 OpenAI API 키 설정을 엽니다. 질문에 관련된 이미지와 전사가 OpenAI 요청에 포함되므로 사용 허가를 받은 자료를 선택합니다.
 3. 30초 이상 설명이 이어지고 화면에서 주제가 표시되는 구간을 고릅니다. 앱의 GPU 상태를 확인합니다.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diagnose
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
-```
+시연 전 상세 환경은 PowerShell에서 `scripts/run-demo.ps1 -Diagnose`로 확인할 수 있습니다.
 
 ## 시연 순서
 
@@ -42,10 +38,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 
 ## 전달 파일과 권장 환경
 
-릴리스 브랜치의 소스와 이 진행서를 전달합니다. 설치와 실행에 필요한 파일은
-`scripts/setup-demo.ps1`, `scripts/run-demo.ps1`, `scripts/prepare_demo_models.py`,
-`requirements-*-win-py312.txt`입니다. 받는 PC에서 설치 스크립트가 가상환경과 모델을
-준비합니다. `.env`, 로컬 가상환경, 모델 캐시, 강의 영상과 세션은 각 PC에서 관리합니다.
+릴리스 브랜치의 소스와 이 진행서를 전달합니다. 받는 PC에서 `CLUE 실행.vbs`를 열면
+내부 설치 스크립트가 가상환경과 모델을 준비합니다. `.env`, 로컬 가상환경, 모델 캐시,
+강의 영상과 세션은 각 PC에서 관리합니다.
 
 시연 준비 기준으로 Windows x64, Python 3.12 x64, RAM 16GB와 여유 저장 공간 15GB를
 권장합니다. 실기 검증 GPU는 RTX 4060 Ti 8GB입니다. GPU 워밍업이 실패하면 앱이 사유를 안내하고 수집을 제한합니다. 설치와 실제 GPT 호출에는 인터넷 연결이 필요합니다.

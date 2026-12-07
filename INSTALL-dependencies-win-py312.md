@@ -14,11 +14,17 @@ RTX 4060 Ti는 Ada(8.9), RTX 5060은 Blackwell(12.0)입니다. CUDA 12.8부터 B
 
 ## 설치
 
-PowerShell에서 아래 두 명령을 실행합니다. 설치는 사용자별 가상환경 `.venv312`와
+Python 3.12 x64와 Python Launcher를 설치한 뒤 프로젝트 루트에서 **`CLUE 실행.vbs`**를 더블클릭합니다.
+누락된 환경을 준비하는 동안 설치 창이 진행 상황을 표시하고 완료되면 앱이 자동 실행됩니다.
+설치 오류는 `clue-launch.log`에서, 앱 시작 및 모델 초기화 오류는 `clue.log`에서 확인할 수 있습니다.
+
+설치는 프로젝트의 가상환경 `.venv312`와
 프로젝트의 `models/`, `.cache/`를 사용하고, NVIDIA 드라이버나 시스템 PATH를
 수정하지 않습니다. 서비스 설치는 CUDA 12.9를 지원하는 NVIDIA GPU와 드라이버를 요구합니다.
 `nvidia-smi` 장치 확인을 통과하면 GPU 휠과 GPU 모델을 준비합니다. 실제 호환성은 앱의 모델별 워밍업으로 판정합니다.
 공통 최소 VRAM 수치는 아직 확정하지 않았습니다. 아래 검증 사례와 실행 진단을 참고하세요.
+
+개발 또는 설치 진단은 PowerShell에서 실행합니다.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
@@ -81,7 +87,7 @@ cuBLAS·cuDNN 버전과 충돌하므로 통합 설치에서 제외합니다.
 
 ## 시작 경로와 DLL 충돌
 
-1. `python -m desktop_app.main --service`가 PySide6 창을 표시합니다. 창이 열린 뒤 모델을 준비합니다.
+1. `CLUE 실행.vbs`가 `pythonw.exe`로 설치 상태를 확인하고 PySide6 창을 표시합니다. 창이 열린 뒤 모델을 준비합니다.
 2. 수집 전 프레임 분류기와 Whisper, 활성 검색 모델을 로드합니다. WASAPI 장치와 리샘플러를 준비합니다.
 3. Full의 Paddle 모델은 전용 Python 작업 스레드에서 생성, 워밍업, 추론, 종료를 수행합니다. 임베딩과 재정렬은 CPU에서 사전 로딩합니다.
 4. Windows GPU 분류기는 가중치 파일을 확인한 뒤 설치된 torch를 먼저 불러옵니다. 이어서 선택한 CUDA 장치에서 PaddleOCR 모델을 초기화합니다. 워밍업이 끝나면 정기 캡처가 시작됩니다. 검사 또는 워밍업 실패 시 GUI에 원인을 표시하고 세션 시작을 중단합니다.

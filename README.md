@@ -7,11 +7,11 @@ CLUE는 온라인 강의 화면과 시스템 오디오를 수집하고, 학습�
 ## 설치 및 실행
 
 1. Windows x64에 **Python 3.12**와 Python Launcher, CUDA 12.9를 지원하는 NVIDIA 드라이버를 설치합니다.
-2. 저장소를 내려받고 루트에서 **`CLUE 실행.cmd`**를 더블클릭합니다. 첫 실행에서 가상환경과 모델을 준비합니다.
+2. 저장소를 내려받고 루트에서 **`CLUE 실행.vbs`**를 더블클릭합니다. 설치나 복구가 필요하면 진행 창이 열립니다. 준비가 끝나면 CLUE가 자동으로 시작되고 이후에는 콘솔 창 없이 실행됩니다.
 3. 앱의 도구 모음에서 **OpenAI API 키 설정**을 열어 키를 저장합니다. 키를 등록하기 전에도 화면과 음성 수집을 사용할 수 있습니다.
 4. 강의 창 또는 화면 영역을 선택하고 수집을 시작합니다. 녹화 중 질문을 입력하면 응답이 스트리밍됩니다.
 
-PowerShell에서 설치 및 실행하려면 아래 명령을 사용합니다.
+개발·디버깅 시에는 PowerShell에서 아래 명령을 사용할 수 있습니다.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1

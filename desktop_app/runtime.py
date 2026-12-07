@@ -228,19 +228,50 @@ def automatic_audio_options(gpu_model: str, notice, *, allow_cpu: bool = True):
         )), f"음성 {'GPU ' + str(probe.get('index', 0)) if device == 'cuda' else 'CPU'} · {model_name} · {probe['compute_type']}"
 
 
-def service_installation_ready() -> bool:
+def missing_service_packages() -> list[str]:
+    from importlib.metadata import PackageNotFoundError, requires, version
     from importlib.util import find_spec
 
+    # Check import availability without starting Qt, CUDA or any inference libraries.
+    modules = (
+        "PySide6", "markdown_it", "dotenv", "mss", "cv2", "numpy", "scipy",
+        "paddle", "paddleocr", "paddlex", "av", "faster_whisper", "ctranslate2",
+        "pyaudiowpatch", "kiwipiepy", "kiwipiepy_model", "openai", "torch",
+        "sentence_transformers", "transformers", "huggingface_hub",
+    )
+    missing = [module for module in modules if find_spec(module) is None]
+    try:
+        paddle_requirements = requires("paddlepaddle-gpu") or []
+    except PackageNotFoundError:
+        return [*missing, "paddlepaddle-gpu"]
+    if "nvidia-cudnn-cu12==9.9.0.52" not in paddle_requirements:
+        return [*missing, "paddlepaddle-gpu (cu129)"]
+    for requirement in paddle_requirements:
+        if requirement.startswith("nvidia-"):
+            package, _, expected = requirement.partition("==")
+            try:
+                installed = version(package)
+            except PackageNotFoundError:
+                installed = None
+            if installed != expected:
+                missing.append(requirement)
+    return missing
+
+
+def missing_service_models() -> list[str]:
     from frame_processing.classification import DEFAULT_MODEL_DIR, MODEL_FILES
     from rag.embeddings import default_embedding_is_ready
 
+    missing = []
     try:
         local_whisper_model(GPU_WHISPER)
     except FileNotFoundError:
-        return False
-    return (find_spec("paddle") is not None and find_spec("paddleocr") is not None
-            and all(has_model_file(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES)
-            and default_embedding_is_ready())
+        missing.append(f"Whisper {GPU_WHISPER}")
+    missing.extend(str(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES
+                   if not has_model_file(DEFAULT_MODEL_DIR / name))
+    if not default_embedding_is_ready():
+        missing.append("MiniLM")
+    return missing
 
 
 def diagnostics() -> dict:
