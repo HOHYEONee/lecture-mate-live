@@ -34,6 +34,16 @@ class ResultsTab(QWidget):
         for widget in (self.runs, refresh, self.export, self.hovie):
             bar.addWidget(widget)
         layout.addLayout(bar)
+        scoring = QHBoxLayout()
+        self.packages = QPushButton("평가 ZIP 내보내기")
+        human = QPushButton("블라인드 채점")
+        claude = QPushButton("Claude 평가 관리")
+        self.packages.clicked.connect(self._packages)
+        human.clicked.connect(self._human_scoring)
+        claude.clicked.connect(self._claude_scoring)
+        for widget in (self.packages, human, claude):
+            scoring.addWidget(widget)
+        layout.addLayout(scoring)
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -84,6 +94,7 @@ class ResultsTab(QWidget):
         qid = self.questions.currentText()
         self.export.setEnabled(self.record is not None)
         self.hovie.setEnabled(self.record is not None)
+        self.packages.setEnabled(self.record is not None)
         if self.record is None:
             self.answers.clear()
             self.details.clear()
@@ -129,6 +140,34 @@ class ResultsTab(QWidget):
         dialog = HovieDialog(self.record, max(0, self.questions.currentIndex()), self.folder, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._load()
+
+    def _packages(self) -> None:
+        from .scoring.package_ui import PackageDialog
+
+        try:
+            PackageDialog(self.folder, self.sessions.parent, self.record, self).exec()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "패키지 도구 열기 실패", str(exc))
+
+    def _human_scoring(self) -> None:
+        from .scoring.ui import HumanScoringPanel
+
+        self._open_scoring_panel(HumanScoringPanel, "CLUE · 인간 블라인드 채점")
+
+    def _claude_scoring(self) -> None:
+        from .scoring.claude_ui import ClaudePanel
+
+        self._open_scoring_panel(ClaudePanel, "CLUE · Claude 독립 평가 관리")
+
+    def _open_scoring_panel(self, panel, title) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(1050, 820)
+        try:
+            QVBoxLayout(dialog).addWidget(panel(self.sessions.parent, dialog))
+            dialog.exec()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Scoring Mode 열기 실패", str(exc))
 
 
 def summarize_snapshot(question, availability):

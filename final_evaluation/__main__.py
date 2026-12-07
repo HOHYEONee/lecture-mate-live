@@ -6,25 +6,41 @@ from math import isfinite
 from pathlib import Path
 import sys
 
-from desktop_app.main import PrivateLogFormatter, configure_environment, ensure_standard_streams
-
-
 def main(argv=None) -> int:
     root = Path(__file__).resolve().parents[1]
-    parser = argparse.ArgumentParser(description="CLUE Final Evaluation · STEP 1")
+    parser = argparse.ArgumentParser(description="CLUE Final Evaluation")
     parser.add_argument("--data-dir", type=Path, default=root / "evaluation_data")
     parser.add_argument("--launch-interval", type=float, default=1.0, metavar="SECONDS")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--scoring", action="store_true", help="offline human blind scoring")
+    modes.add_argument("--claude", action="store_true", help="manual Claude evaluation batch management")
     args = parser.parse_args(argv)
     if not isfinite(args.launch_interval) or args.launch_interval <= 0:
         parser.error("--launch-interval must be a positive, finite number")
+    from PySide6.QtWidgets import QApplication
+
+    if args.scoring or args.claude:
+        app = QApplication([sys.argv[0]])
+        app.setApplicationName("CLUE Scoring")
+        if args.scoring:
+            from .scoring.ui import HumanScoringPanel
+
+            window = HumanScoringPanel(args.data_dir.resolve())
+        else:
+            from .scoring.claude_ui import ClaudePanel
+
+            window = ClaudePanel(args.data_dir.resolve())
+        window.show()
+        return app.exec()
+
+    from desktop_app.main import PrivateLogFormatter, configure_environment, ensure_standard_streams
+
     ensure_standard_streams()
     configure_environment(root)
     handler = logging.StreamHandler()
     handler.setFormatter(PrivateLogFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    from PySide6.QtWidgets import QApplication
-
     from .window import EvaluationWindow
 
     app = QApplication([sys.argv[0]])
