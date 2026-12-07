@@ -44,7 +44,7 @@ def digest(value) -> str:
     return sha256(dumps(value).encode("utf-8")).hexdigest()
 
 
-def parse_json(data):
+def parse_json(data, *, limit=JSON_LIMIT):
     def unique(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -54,7 +54,7 @@ def parse_json(data):
     def reject_constant(_):
         raise ValueError("JSON에 유한하지 않은 숫자가 있습니다.")
 
-    if len(data) > JSON_LIMIT:
+    if len(data) > limit:
         raise ValueError("JSON 크기 제한을 초과했습니다.")
     return json.loads(data, object_pairs_hook=unique, parse_constant=reject_constant)
 

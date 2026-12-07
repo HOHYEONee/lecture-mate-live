@@ -12,9 +12,17 @@
 | STEP 2 Scoring Mode | 강의별 패키지 교환, 실험 조건을 숨긴 독립 채점, 평가자별 채점 결과 공유 |
 | STEP 3 Analysis Mode | 전체 결과와 채점 통합, 불일치 검토·합의, 통계 분석, Excel·CSV 출력 |
 
-STEP 1은 평가 실행과 오프라인 검토 보고서를 제공한다. STEP 2는 블라인드 ZIP, 인간 독립 채점 및 Claude 수동 교차 평가를 제공한다. STEP 3의 통합 분석과 통계는 후속 작업이다. [채점 모드 개발 문서](scoring-mode.md) · [팀원용 평가 가이드](evaluation-guide.md)
+STEP 1은 평가 실행과 오프라인 검토 보고서를 제공한다. STEP 2는 블라인드 ZIP, 인간 독립 채점 및 Claude 수동 교차 평가를 제공한다. STEP 3에서는 원본과 채점을 검증한 뒤 블라인드 합의, 실험별 대응 분석, 신뢰도 계산, Excel·CSV·JSON·PNG·SVG·Markdown 출력을 진행한다. [채점 모드](scoring-mode.md) · [분석 모드](analysis-mode.md) · [지표 정의](evaluation-metrics.md) · [팀원용 가이드](evaluation-guide.md)
 
 STEP 2와 STEP 3의 변경 사항은 각 개발 작업을 검증한 직후 `evaluation` 브랜치에 커밋하고 `origin/evaluation`에 푸시한다.
+
+### 오프라인 분석 실행
+
+```powershell
+& .\.venv312\Scripts\python.exe -m final_evaluation --analysis
+```
+
+Analysis Mode는 Python 3.12와 기존 PySide6 환경에서 실행된다. 온라인 모델, API 키, GPU가 필요 없는 별도 경로다. `--data-dir`에는 팀장 분석 작업 폴더를 지정한다. 공식 결과의 조건별 분석은 인간 채점과 합의를 확정한 후 공개된다.
 
 ## 실행 및 등록
 

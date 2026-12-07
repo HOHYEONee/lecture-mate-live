@@ -14,22 +14,28 @@ def main(argv=None) -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--scoring", action="store_true", help="offline human blind scoring")
     modes.add_argument("--claude", action="store_true", help="manual Claude evaluation batch management")
+    modes.add_argument("--analysis", action="store_true", help="offline integration, consensus and reporting")
     args = parser.parse_args(argv)
     if not isfinite(args.launch_interval) or args.launch_interval <= 0:
         parser.error("--launch-interval must be a positive, finite number")
     from PySide6.QtWidgets import QApplication
 
-    if args.scoring or args.claude:
+    if args.scoring or args.claude or args.analysis:
         app = QApplication([sys.argv[0]])
         app.setApplicationName("CLUE Scoring")
         if args.scoring:
             from .scoring.ui import HumanScoringPanel
 
             window = HumanScoringPanel(args.data_dir.resolve())
-        else:
+        elif args.claude:
             from .scoring.claude_ui import ClaudePanel
 
             window = ClaudePanel(args.data_dir.resolve())
+        else:
+            from .analysis_mode.ui import AnalysisWindow
+
+            app.setApplicationName("CLUE Analysis")
+            window = AnalysisWindow(args.data_dir.resolve())
         window.show()
         return app.exec()
 
