@@ -74,6 +74,26 @@ class DemoReadinessTests(unittest.TestCase):
                         client.stream(LLMRequest("", ()))
         self.assertEqual(headers, ["Bearer initial-fixture", "Bearer rotated-fixture"])
 
+    def test_malformed_key_is_reported_before_request_and_preserves_saved_key(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENAI_API_KEY": "테스트용자리표시자"}):
+            with patch("openai.OpenAI") as factory:
+                with self.assertRaises(LLMError) as error:
+                    OpenAIClient()
+                factory.assert_not_called()
+            self.assertEqual(error.exception.code, "llm_api_key_invalid")
+            self.assertNotIn("테스트용자리표시자", str(error.exception))
+            controller = production_controller()
+            try:
+                self.assertTrue(controller.needs_openai_api_key)
+                self.assertIn("형식", controller.openai_api_key_issue)
+            finally:
+                controller.shutdown()
+            env_file = Path(folder) / ".env"
+            save_openai_api_key("valid-fixture", env_file)
+            with self.assertRaisesRegex(ValueError, "형식"):
+                save_openai_api_key("입력값", env_file)
+            self.assertEqual(dotenv_values(env_file)["OPENAI_API_KEY"], "valid-fixture")
+
     def test_api_authentication_failure_hides_credential(self):
         class Rejected(Exception):
             status_code = 401

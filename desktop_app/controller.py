@@ -17,6 +17,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from core import SessionManager, SessionResources
+from context_qa.llm import openai_api_key_error
 from context_qa.recent_window import MODE as RECENT_WINDOW
 from interface_spec.contracts import (
     AnswerEvent,
@@ -255,8 +256,13 @@ class DesktopController(QObject):
                 self._start_session(self._region, self._audio_device_id or "default", requested_at)
 
     @property
+    def openai_api_key_issue(self) -> str:
+        error = openai_api_key_error(os.environ.get("OPENAI_API_KEY", "")) if self.uses_real_qa else None
+        return str(error) if error is not None else ""
+
+    @property
     def needs_openai_api_key(self) -> bool:
-        return self.uses_real_qa and not os.environ.get("OPENAI_API_KEY", "").strip()
+        return bool(self.openai_api_key_issue)
 
     def _set_state(self, state: SessionState) -> None:
         if state != self._state:

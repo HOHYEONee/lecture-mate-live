@@ -52,7 +52,7 @@ COLUMN_NOTES = {
     ("questions", "submitted_ms"): "제출 시각. 이 시각 이후 자료는 답변에 쓰지 않음",
     ("questions", "input_capture_seq"): "질문 시작 스냅샷의 `frame_history.capture_seq`. 스냅샷이 없으면 `-1`.",
     ("questions", "submit_capture_seq"): "제출 스냅샷의 `frame_history.capture_seq`. 스냅샷이 없으면 `-1`.",
-    ("questions", "question_type"): "`current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `general`",
+    ("questions", "question_type"): "`current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `overview` / `general`",
     ("answers", "answer"): "완료 답변 또는 취소 시 부분 답변, 실패 시 빈 문자열",
     ("answers", "context_tag"): "대화 주제 번호(1부터). 같은 번호끼리 이전 대화로 묶음",
     ("answers", "used_frame_ids"): "모델에 보낸 이미지 `frame_id` JSON 배열(보낸 순서)",

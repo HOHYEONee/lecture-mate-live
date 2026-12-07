@@ -145,7 +145,9 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertEqual(window.collection_label.text(), "선택한 창이 최소화되어 화면 수집을 일시 대기 중입니다.")
         elapsed = session.clock.now_ms()
         blocks.put(AudioBlock([0.1] * 800, elapsed))
-        wait_for(lambda: bool(context.store.transcripts_between(None, session.clock.now_ms())))
+        wait_for(lambda: bool(context.store.transcripts_between(
+            None, session.clock.now_ms(), cutoff_source_audio=True,
+        )))
         self.assertTrue(transcriber.transcribe.called)
         source.stop.assert_not_called()
 

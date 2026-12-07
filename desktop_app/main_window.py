@@ -848,7 +848,7 @@ class MainWindow(QMainWindow):
             self._clear_answer_render_range()
             self._awaiting_question_id = None
             self._set_question_busy(False)
-            if event.code in {"llm_api_key_required", "llm_auth_failed", "llm_permission_denied"}:
+            if event.code in {"llm_api_key_required", "llm_api_key_invalid", "llm_auth_failed", "llm_permission_denied"}:
                 self._api_key_issue = event.message
                 self._update_api_key_notice()
                 if question and not self.question_input.toPlainText():
@@ -1145,9 +1145,7 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
 
     def _update_api_key_notice(self) -> None:
-        message = self._api_key_issue
-        if self.controller.needs_openai_api_key and not message:
-            message = "질문에 답하려면 OpenAI API 키가 필요합니다."
+        message = self._api_key_issue or self.controller.openai_api_key_issue
         self.api_key_message.setText(message)
         self.api_key_notice.setVisible(self.controller.uses_real_qa and bool(message))
         self.api_key_action.setEnabled(self._awaiting_question_id is None)

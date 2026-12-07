@@ -14,6 +14,9 @@
 | 기본 API 모델 | `gpt-6.2-sol` |
 | 모델 변경 (선택) | 환경변수 `CLUE_MODEL` (개발용 권장 `gpt-6-luna`), `CLUE_REASONING_EFFORT` (`low`·`medium`·`high`·`xhigh`·`max`, 미설정 시 모델 기본값) |
 | 지연·비용 조절 (선택) | `CLUE_IMAGE_DETAIL` (`auto`·`low`·`high`, 기본 `auto`), `CLUE_MAX_FRAMES` (스냅샷 외 이미지 수, 기본 8), `CLUE_RECENT_WINDOW_MS` (최근 전사 범위, 기본 600000), `CLUE_MAX_OUTPUT_TOKENS` (기본 없음), `CLUE_TIMEOUT_S` (API 요청 제한 시간, 기본 60) |
+| 답변 표기 (선택, 기본 꺼짐) | `CLUE_PLAIN_MATH=1` (수식을 LaTeX 대신 Σ·×·ᵀ·² 같은 일반 기호로, 답변 첫 줄 # 제목 금지), `CLUE_TIME_STYLE` (`absolute` 기본: 전사·화면에 수집 시계 mm:ss, 출처는 "강의에서 [mm:ss]경에" / `relative`: 시각 대신 "약 N분 전", 출처는 "강의에서 약 N분 전에" / `collected`: 표기는 mm:ss 그대로, 출처를 "수집 시작 후 [mm:ss]경에"로) |
+
+답변 표기는 Full과 Recent-window에 공통으로 적용되고, 세션 시작 시 값을 고정해 평가 설정에 기록합니다. 전체 요약 규칙과 과거 검색은 Full에 적용합니다.
 
 첫 조각이 오기 전 일시 오류(429, 5xx, 연결·시간 초과)는 1초 뒤 한 번 다시 요청합니다. 재시도 횟수와 과거 검색 시간은 `answers.retries`, `answers.rag_search_ms`에 남고 `show_answers`에서 볼 수 있습니다.
 
@@ -51,7 +54,7 @@ qa.start(
 | `"none"` | 과거 검색 없음 |
 
 - 전사는 저장 후 별도 스레드(`context-qa-rag`)에서 인덱싱합니다. 큐 소비와 UI를 막지 않습니다.
-- 질문은 유형(`current_visual` / `past` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다.
+- 질문은 유형(`current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `overview` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다. "총정리", "강의 전체 요약"처럼 강의 전체를 묻는 `overview`는 검색 없이 강의 시작부터 질문 시각까지의 전사를 구간별로 보냅니다.
 
 ### 앱 연결 (`desktop_app`)
 

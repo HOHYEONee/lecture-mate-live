@@ -5,6 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from unittest import mock
 
 from context_qa import (
     ContextQAService,
@@ -17,6 +18,7 @@ from context_qa import (
     select,
 )
 from context_qa.llm import ImagePart, TextPart
+from context_qa.prompt import INSTRUCTIONS, OVERVIEW_RULE
 from context_qa.selector import _visual_around, content_tokens
 from interface_spec.contracts import (
     AnswerResult,
@@ -130,6 +132,13 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(content_tokens("아까 설명한 스택 프레임이 뭐였지?"), {"스택", "프레임"})
         self.assertIn("x19", content_tokens("X19는"))
 
+    def test_content_tokens_drop_request_and_scope_words(self) -> None:
+        self.assertEqual(
+            content_tokens("오늘 강의에서 협업 필터링 장단점 비교한 내용으로 객관식 문제 만들어 줘"),
+            {"협업", "필터링", "장단점", "비교한"},
+        )
+        self.assertEqual(content_tokens("저쪽 앞부분에서 배웠다고 한 내용 다시"), set())
+
 
 class SelectorTests(LectureFixture):
     def test_general_uses_latest_eight_frames(self) -> None:
@@ -188,6 +197,20 @@ class SelectorTests(LectureFixture):
                 selection = select(partial, QuestionType.GENERAL, self.store, self.rag)
                 self.assertEqual([frame.frame_id for frame in selection.snapshots], [expected])
 
+    def test_full_excludes_future_snapshots_and_audio_sources(self) -> None:
+        late_audio = TranscriptSegment(SID, "late_audio", SUBMIT - 3000, SUBMIT - 1000,
+                                       "스택 프레임", SUBMIT + 1000)
+        self.store.add_events([late_audio])
+        hit = RAGSearchHit(SID, "late_hit", late_audio.start_ms, late_audio.end_ms,
+                           late_audio.text, (late_audio.segment_id,), 1.0)
+        req = question("아까 스택 프레임이 뭐였지?")
+        req = replace(req, submit_frame=replace(req.submit_frame, timestamp_ms=SUBMIT + 1))
+        sel = select(req, QuestionType.PAST, self.store, FixedRAG([hit]))
+        self.assertEqual([f.frame_id for f in sel.snapshots], ["q1_in"])
+        self.assertNotIn(late_audio, sel.recent_transcripts)
+        self.assertIsNone(sel.t_star_ms)
+        self.assertIn("rag_no_hits", sel.notes)
+
     def test_past_without_rag_falls_back_to_general(self) -> None:
         request, sel = self.pick("아까 설명한 스택 프레임이 뭐였지?", rag=None)
         self.assertEqual(sel.question_type, QuestionType.PAST)
@@ -213,6 +236,14 @@ class SelectorTests(LectureFixture):
         self.assertIsNone(sel.t_star_ms)
         self.assertEqual(sel.past_frames, ())
         self.assertEqual(sel.notes, ("rag_hit_unrelated: c1",))
+
+    def test_hit_sharing_only_stopwords_is_dropped(self) -> None:
+        hit = RAGSearchHit(SID, "c2", 100_000, 109_000, "오늘 강의 내용 정리는 다시 앞부분에서", ("t010",), 0.03)
+        text = "오늘 강의에서 스택 프레임 비교한 내용으로 객관식 문제 다시 만들어 줘"
+        request, sel = self.pick(text, rag=FixedRAG([hit]))
+        self.assertEqual(sel.question_type, QuestionType.PAST)
+        self.assertIsNone(sel.t_star_ms)
+        self.assertEqual(sel.notes, ("rag_hit_unrelated: c2",))
 
     def test_hit_after_submission_is_ignored(self) -> None:
         hit = RAGSearchHit(SID, "late", SUBMIT + 50_000, SUBMIT + 59_000, "스택 프레임 나중", ("late",), 0.03)
@@ -277,6 +308,56 @@ class SelectorTests(LectureFixture):
             self.store.add_answer(AnswerResult(SID, qid, f"답 {qid}", None, (), (), 10, 20))
         _, sel = self.pick("캐시 메모리가 뭐야?")
         self.assertEqual([p.question_id for p in sel.qa_history], ["a", "b"])
+
+
+class OverviewTests(LectureFixture):
+    def test_overview_covers_whole_lecture_without_rag(self) -> None:
+        request, sel = self.pick("오늘 강의 내용 총정리해줘")
+        self.assert_common(request, sel)
+        self.assertEqual(sel.question_type, QuestionType.OVERVIEW)
+        self.assertEqual(self.rag.searches, [])
+        self.assertIsNone(sel.rag_search_ms)
+        self.assertIsNone(sel.t_star_ms)
+        self.assertEqual(len(sel.overview_bins), 5)
+        self.assertEqual(sel.overview_bins[0].segments[0].segment_id, "t000")
+        self.assertEqual(sel.overview_bins[-1].segments[-1].segment_id, "t299")
+        self.assertEqual(len(sel.past_transcripts), 300)
+        self.assertTrue(sel.notes[0].startswith("overview_bins=5, chars="))
+        self.assertEqual(len(sel.past_frames), 6)
+        self.assertTrue(all(f.frame_type == FrameType.TEXT for f in sel.past_frames))
+        self.assertEqual(len(sel.recent_frames), 2)
+
+    def test_overview_excerpts_evenly_when_over_budget(self) -> None:
+        with mock.patch("context_qa.selector.OVERVIEW_TRANSCRIPT_CHARS", 1000):
+            request, sel = self.pick("강의 전체 요약해줘")
+        self.assert_common(request, sel)
+        self.assertEqual(len(sel.overview_bins), 5)
+        for b in sel.overview_bins:
+            self.assertTrue(b.segments)
+            self.assertLessEqual(sum(len(s.text) for s in b.segments), 200)
+            self.assertTrue(all(b.start_ms <= s.start_ms < b.end_ms for s in b.segments))
+            starts = [s.start_ms for s in b.segments]
+            self.assertEqual(starts, sorted(starts))
+        self.assertLess(len(sel.past_transcripts), 300)
+        self.assertEqual(sel.past_transcripts[0].segment_id, "t000")
+        self.assertEqual(sel.overview_bins[-1].segments[-1].segment_id, "t299")
+
+    def test_overview_prompt_has_binned_section_and_rule(self) -> None:
+        request, sel = self.pick("오늘 강의 내용 총정리해줘")
+        bundle = build_prompt(request, sel, self.session_dir)
+        texts = [p.text for p in bundle.request.parts if isinstance(p, TextPart)]
+        section = next(t for t in texts if t.startswith("## 강의 전체 전사 (구간별 발췌)"))
+        self.assertIn("[구간 1: 00:00~10:00]\n[00:00] 레지스터 할당 예시 0번", section)
+        self.assertIn("[구간 5: 40:00~50:00]", section)
+        self.assertFalse(any(t.startswith("## 관련 과거 전사") for t in texts))
+        self.assertEqual(len(bundle.segment_ids), 360)
+        self.assertTrue(bundle.request.instructions.startswith(INSTRUCTIONS))
+        self.assertTrue(bundle.request.instructions.endswith(OVERVIEW_RULE))
+
+    def test_non_overview_instructions_unchanged(self) -> None:
+        request, sel = self.pick("아까 설명한 스택 프레임이 뭐였지?")
+        bundle = build_prompt(request, sel, self.session_dir)
+        self.assertEqual(bundle.request.instructions, INSTRUCTIONS)
 
 
 class PromptLayoutTests(LectureFixture):

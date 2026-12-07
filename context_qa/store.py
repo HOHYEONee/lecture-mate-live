@@ -211,8 +211,9 @@ class QAPair:
 
 
 class ContextStore:
-    def __init__(self, session_id: str, db_path: str | Path) -> None:
+    def __init__(self, session_id: str, db_path: str | Path, *, replay_answer_timing: bool = False) -> None:
         self.session_id = session_id
+        self._replay_answer_timing = replay_answer_timing
         self._lock = RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         if str(db_path) != ":memory:":
@@ -551,6 +552,26 @@ class ContextStore:
             rows = self._conn.execute(sql, params).fetchall()
         return tuple(TranscriptSegment(*r) for r in rows)
 
+    def transcripts_from_future_audio(self, segment_ids: Iterable[str], until_ms: int) -> set[str]:
+        ids = sorted(set(segment_ids))
+        if not ids:
+            return set()
+        placeholders = ",".join("?" * len(ids))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT segment_id FROM transcripts WHERE session_id = ? AND segment_id IN ({placeholders}) "
+                "AND source_audio_end_ms > ?",
+                (self.session_id, *ids, until_ms),
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    def _replay_answer_cutoff(self, params: list[object], until_ms: int) -> str:
+        if not self._replay_answer_timing:
+            return ""
+        # Wall-clock answer duration conservatively bounds elapsed collection time.
+        params.append(until_ms)
+        return " AND q.submitted_ms + a.elapsed_ms <= ?"
+
     def recent_qa(self, limit: int = 5, until_ms: int | None = None, *,
                   include_boundary: bool = False) -> tuple[QAPair, ...]:
         sql = (
@@ -563,6 +584,7 @@ class ContextStore:
         if until_ms is not None:
             sql += " AND q.submitted_ms <= ?" if include_boundary else " AND q.submitted_ms < ?"
             params.append(until_ms)
+            sql += self._replay_answer_cutoff(params, until_ms)
         sql += " ORDER BY q.submitted_ms DESC"
         if include_boundary:
             sql += ", q.rowid DESC"
@@ -588,6 +610,7 @@ class ContextStore:
         if until_ms is not None:
             sql += " AND q.submitted_ms < ?"
             params.append(until_ms)
+            sql += self._replay_answer_cutoff(params, until_ms)
         sql += " ORDER BY q.submitted_ms DESC LIMIT ?"
         params.append(limit)
         with self._lock:
@@ -604,6 +627,7 @@ class ContextStore:
         if until_ms is not None:
             sql += " AND q.submitted_ms < ?"
             params.append(until_ms)
+            sql += self._replay_answer_cutoff(params, until_ms)
         with self._lock:
             row = self._conn.execute(sql, params).fetchone()
         return row[0] or 0

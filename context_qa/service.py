@@ -28,7 +28,7 @@ from interface_spec.contracts import (
 from .classifier import classify
 from .evaluation import PRICING_DATE, PRICING_SOURCE, capture_attempt, model_settings, total_cost, total_usage
 from .llm import LLMClient, LLMError, LLMStream, OpenAIClient, Usage, env_int
-from .prompt import PromptBundle, build_prompt
+from .prompt import PromptBundle, build_prompt, prompt_style_settings
 from .recent_window import FRAME_WINDOW_MS, MAX_FRAMES, MODE, QA_PAIRS
 from .recent_window_store import PendingFrameWindow, RecentWindowStore
 from .selector import ContextSelection, select
@@ -135,6 +135,7 @@ class ContextQAService:
         try:
             settings = {
                 "llm": model_settings(self._llm), "llm_max_attempts": LLM_ATTEMPTS,
+                "prompt_style": prompt_style_settings(),
                 "llm_retry_delay_s": RETRY_DELAY_S,
                 "frame_window_ms": FRAME_WINDOW_MS if self._strategy == MODE else None,
                 "max_frames": MAX_FRAMES if self._strategy == MODE else self._max_frames,
@@ -360,7 +361,10 @@ class ContextQAService:
                     request, question_type, store, self.rag, max_frames=self._max_frames,
                     recent_window_ms=self._recent_window_ms,
                 )
-            bundle = build_prompt(request, selection, session_dir, recent_window=recent_window)
+            bundle = build_prompt(
+                request, selection, session_dir, recent_window=recent_window,
+                **self._session_settings["prompt_style"],
+            )
             with self._qa_lock:
                 if task.done:
                     return

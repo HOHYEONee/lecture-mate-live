@@ -73,10 +73,28 @@ def env_int(name: str, default: int | None) -> int | None:
     return value if value > 0 else default
 
 
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw if raw in choices else default
+
+
+def openai_api_key_error(key: str) -> LLMError | None:
+    key = key.strip()
+    if not key:
+        return LLMError("llm_api_key_required", "CLUE의 API 키 설정에서 OpenAI 키를 입력하세요.")
+    if not key.isascii() or not key.isprintable() or any(character.isspace() for character in key):
+        return LLMError("llm_api_key_invalid", "OpenAI API 키 형식이 올바르지 않습니다. 발급된 키를 다시 입력하세요.")
+    return None
+
+
 def _openai_api_key() -> str:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not key:
-        raise LLMError("llm_api_key_required", "CLUE 도구 모음의 API 키 설정에서 OpenAI 키를 입력하세요.")
+    if error := openai_api_key_error(key):
+        raise error
     return key
 
 

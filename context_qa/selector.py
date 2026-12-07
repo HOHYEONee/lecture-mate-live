@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from interface_spec.contracts import (
@@ -13,7 +14,7 @@ from interface_spec.contracts import (
     TranscriptSegment,
 )
 
-from .classifier import PAST_CUES, QuestionType
+from .classifier import PAST_CUE_WORDS, PAST_CUES, QuestionType
 from .store import ContextStore, QAPair, StoredFrame
 
 MAX_TOTAL_FRAMES = 10
@@ -33,11 +34,24 @@ _PARTICLES = (
     "하고", "처럼", "보다", "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "란",
 )
 _STOPWORDS = frozenset(
-    {cue for cue in PAST_CUES if " " not in cue}
+    {cue for cue in PAST_CUES + PAST_CUE_WORDS if " " not in cue}
     | {"조금", "방금", "설명", "설명한", "설명했던", "설명하신", "말씀", "말씀하신", "교수님",
        "뭐였지", "뭐였더라", "뭐야", "뭐예요", "무엇", "무엇인가요", "어떤", "그거", "그게", "이거", "저거"}
+    | {"오늘", "강의", "이번", "내용", "정리", "총정리", "요약", "전체", "문제", "객관식", "주관식",
+       "만들어", "만들어줘", "내줘", "비교", "다시", "앞부분", "저쪽", "배운", "배웠던", "배웠다고", "이미"}
 )
 _TYPE_PRIORITY = {FrameType.VISUAL: 0, FrameType.UNKNOWN: 1, FrameType.TEXT: 2}
+_OVERVIEW_FRAME_PRIORITY = {FrameType.TEXT: 0, FrameType.UNKNOWN: 1, FrameType.VISUAL: 2}
+OVERVIEW_BINS = 6
+OVERVIEW_TRANSCRIPT_CHARS = 16_000
+OVERVIEW_RUN_CHARS = 600
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewBin:
+    start_ms: int
+    end_ms: int
+    segments: tuple[TranscriptSegment, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +67,7 @@ class ContextSelection:
     notes: tuple[str, ...] = ()
     next_tag: int = 1
     rag_search_ms: int | None = None
+    overview_bins: tuple[OverviewBin, ...] = ()
 
     @property
     def frames(self) -> tuple[StoredFrame, ...]:
@@ -88,7 +103,7 @@ def select(
     snapshots = _snapshots(request)
     budget = max(0, min(max_frames, MAX_TOTAL_FRAMES - len(snapshots)))
     since = until - recent_window_ms
-    recent_transcripts = store.transcripts_between(since if since > 0 else None, until)
+    recent_transcripts = store.transcripts_between(since if since > 0 else None, until, cutoff_source_audio=True)
     history_limit = DISPUTE_QA_HISTORY if question_type == QuestionType.DISPUTE_ANSWER else QA_HISTORY
     recent_qa = store.recent_qa(history_limit, until_ms=until)
     tags = {p.context_tag for p in recent_qa if p.context_tag is not None}
@@ -103,9 +118,18 @@ def select(
     t_star: int | None = None
 
     rag_search_ms: int | None = None
-    if question_type in RAG_TYPES:
+    overview_bins: tuple[OverviewBin, ...] = ()
+    if question_type == QuestionType.OVERVIEW:
+        recent_ids = {s.segment_id for s in recent_transcripts}
+        overview_bins = _overview_bins(store, until, recent_ids)
+        past_transcripts = tuple(s for b in overview_bins for s in b.segments)
+        past_frames = _overview_frames(store, until, budget)
+        notes.append(
+            f"overview_bins={len(overview_bins)}, chars={sum(len(s.text) for s in past_transcripts)}"
+        )
+    elif question_type in RAG_TYPES:
         started = time.monotonic_ns()
-        hit = _past_hit(request.text, rag, until, notes)
+        hit = _past_hit(request.text, rag, store, until, notes)
         if rag is not None:
             rag_search_ms = (time.monotonic_ns() - started) // 1_000_000
         if hit is not None:
@@ -115,6 +139,7 @@ def select(
             past_transcripts = tuple(
                 s for s in store.transcripts_between(lo if lo > 0 else None, hi)
                 if s.segment_id not in recent_ids
+                and (s.source_audio_end_ms is None or s.source_audio_end_ms <= until)
             )
             window = store.representative_frames_between(lo if lo > 0 else None, hi)
             if question_type == QuestionType.PAST_VISUAL:
@@ -148,11 +173,69 @@ def select(
         notes=tuple(notes),
         next_tag=next_tag,
         rag_search_ms=rag_search_ms,
+        overview_bins=overview_bins,
     )
 
 
+def _bin_edges(until_ms: int, count: int) -> list[tuple[int, int]]:
+    return [(until_ms * i // count, until_ms * (i + 1) // count) for i in range(count)]
+
+
+def _overview_bins(store: ContextStore, until_ms: int, exclude: set[str]) -> tuple[OverviewBin, ...]:
+    segments = [
+        s for s in store.transcripts_between(None, until_ms, cutoff_source_audio=True)
+        if s.segment_id not in exclude
+    ]
+    total = sum(len(s.text) for s in segments)
+    bins = []
+    for lo, hi in _bin_edges(until_ms, OVERVIEW_BINS):
+        inside = tuple(s for s in segments if lo <= s.start_ms < hi)
+        if inside:
+            bins.append(OverviewBin(lo, hi, inside))
+    if total <= OVERVIEW_TRANSCRIPT_CHARS or not bins:
+        return tuple(bins)
+    budget = OVERVIEW_TRANSCRIPT_CHARS // len(bins)
+    return tuple(OverviewBin(b.start_ms, b.end_ms, _excerpt(b.segments, budget)) for b in bins)
+
+
+def _excerpt(segments: tuple[TranscriptSegment, ...], budget: int) -> tuple[TranscriptSegment, ...]:
+    size = sum(len(s.text) for s in segments)
+    if size <= budget:
+        return segments
+    run_chars = max(1, min(OVERVIEW_RUN_CHARS, budget // 2))
+    runs: list[list[TranscriptSegment]] = [[]]
+    for segment in segments:
+        if runs[-1] and sum(len(s.text) for s in runs[-1]) >= run_chars:
+            runs.append([])
+        runs[-1].append(segment)
+    lengths = [sum(len(s.text) for s in run) for run in runs]
+    for count in range(len(runs), 0, -1):
+        indices = sorted({round(i * (len(runs) - 1) / (count - 1)) for i in range(count)} if count > 1 else {0})
+        if sum(lengths[i] for i in indices) <= budget:
+            return tuple(s for i in indices for s in runs[i])
+    return ()
+
+
+def _overview_frames(store: ContextStore, until_ms: int, budget: int) -> tuple[StoredFrame, ...]:
+    if budget <= 0:
+        return ()
+    edges = _bin_edges(until_ms, OVERVIEW_BINS)
+    if len(edges) > budget:
+        edges = [edges[i * len(edges) // budget] for i in range(budget)]
+    picked = []
+    for lo, hi in edges:
+        window = store.representative_frames_between(lo - 1 if lo > 0 else None, hi - 1)
+        if not window:
+            continue
+        center = (lo + hi) // 2
+        picked.append(min(window, key=lambda f: (
+            _OVERVIEW_FRAME_PRIORITY.get(f.frame_type, 1), abs(f.first_timestamp_ms - center), f.first_timestamp_ms,
+        )))
+    return _chronological(picked)
+
+
 def _past_hit(
-    text: str, rag: RAGIndexAPI | None, until_ms: int, notes: list[str]
+    text: str, rag: RAGIndexAPI | None, store: ContextStore, until_ms: int, notes: list[str]
 ) -> RAGSearchHit | None:
     if rag is None:
         notes.append("rag_unavailable")
@@ -162,7 +245,7 @@ def _past_hit(
     except Exception as exc:
         notes.append(f"rag_search_failed: {type(exc).__name__}: {exc}")
         return None
-    hits = [h for h in hits if h.end_ms <= until_ms]
+    hits = eligible_rag_hits(hits, store, until_ms)
     if not hits:
         notes.append("rag_no_hits")
         return None
@@ -171,6 +254,16 @@ def _past_hit(
         notes.append(f"rag_hit_unrelated: {top.chunk_id}")
         return None
     return top
+
+
+def eligible_rag_hits(
+    hits: Iterable[RAGSearchHit], store: ContextStore, until_ms: int,
+) -> tuple[RAGSearchHit, ...]:
+    candidates = tuple(hit for hit in hits if hit.session_id == store.session_id and hit.end_ms <= until_ms)
+    future = store.transcripts_from_future_audio(
+        (segment_id for hit in candidates for segment_id in hit.segment_ids), until_ms,
+    )
+    return tuple(hit for hit in candidates if future.isdisjoint(hit.segment_ids))
 
 
 def _visual_around(window, t_star: int, limit: int) -> tuple[StoredFrame, ...]:
@@ -190,7 +283,10 @@ def _visual_around(window, t_star: int, limit: int) -> tuple[StoredFrame, ...]:
 
 
 def _snapshots(request: QuestionRequest) -> tuple[FrameRecord, ...]:
-    frames = {frame.frame_id: frame for frame in (request.input_frame, request.submit_frame) if frame is not None}
+    frames = {
+        frame.frame_id: frame for frame in (request.input_frame, request.submit_frame)
+        if frame is not None and frame.timestamp_ms <= request.submitted_ms
+    }
     return tuple(frames.values())
 
 

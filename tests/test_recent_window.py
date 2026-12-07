@@ -267,6 +267,7 @@ class BaselineServiceTests(unittest.TestCase):
         text = "\n".join(part.text for part in llm.requests[0].parts if isinstance(part, TextPart))
         self.assertIn("0초부터 들어오는 전사", text)
         self.assertIn("a" * 500, text)
+        self.assertNotIn("현재 화면 확인 불가", text)
         self.assertNotIn("다른 세션", text)
         self.assertNotIn("제출 화면", llm.requests[0].instructions)
         self.assertEqual(service.store.count("chunk_embeddings"), 0)
