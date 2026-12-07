@@ -363,6 +363,8 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._frame_preview_path: Path | None = None
         self._frame_pixmap = QPixmap()
+        self._api_key_issue = ""
+        self._submitted_question = ""
         self._chat_only = False
         self._regular_size = self.size()
         self._regular_splitter_sizes = [3, 2]
@@ -401,6 +403,9 @@ class MainWindow(QMainWindow):
             QPushButton#sendCircle[busy="true"] { background: #e05252; }
             QPushButton#sendCircle[busy="true"]:hover:enabled { background: #cc3f3f; }
             QPushButton#copyButton { color: #77808c; font-size: 12px; }
+            QFrame#apiKeyNotice, QLabel#apiKeyMessage { background: #f2f6fe; color: #334155; }
+            QFrame#apiKeyNotice { border-radius: 9px; }
+            QPushButton#apiKeyAction { color: #315fce; font-weight: 600; }
             QPushButton:disabled { color: #b7bdc7; background: transparent; }
             QTextEdit#questionInput { background: white; border: 1px solid #e2e5e9; border-radius: 20px; padding: 11px 15px; selection-background-color: #dce6ff; }
             QTextEdit#questionInput:focus { border-color: #b6c8f4; }
@@ -461,6 +466,19 @@ class MainWindow(QMainWindow):
         self.copy_button.clicked.connect(self._copy_latest_answer)
         answer_tools_row.addWidget(self.copy_button)
         right_layout.addLayout(answer_tools_row)
+        self.api_key_notice = QFrame()
+        self.api_key_notice.setObjectName("apiKeyNotice")
+        key_row = QHBoxLayout(self.api_key_notice)
+        key_row.setContentsMargins(10, 4, 6, 4)
+        self.api_key_message = QLabel()
+        self.api_key_message.setObjectName("apiKeyMessage")
+        self.api_key_message.setWordWrap(True)
+        self.api_key_action = QPushButton("API 키 설정")
+        self.api_key_action.setObjectName("apiKeyAction")
+        self.api_key_action.clicked.connect(self._edit_openai_api_key)
+        key_row.addWidget(self.api_key_message, 1)
+        key_row.addWidget(self.api_key_action)
+        right_layout.addWidget(self.api_key_notice)
         question_row = QHBoxLayout()
         self.question_input = QuestionInput()
         self.question_input.setPlaceholderText("강의 내용에 대해 질문해 보세요…")
@@ -733,7 +751,9 @@ class MainWindow(QMainWindow):
         if not text or self._awaiting_question_id is not None:
             return
         if self.controller.needs_openai_api_key:
-            self._show_runtime_notice("실제 질의응답을 사용하려면 도구 모음의 API 키 설정을 열어 주세요.")
+            self._update_api_key_notice()
+            self.api_key_action.setFocus()
+            self._show_runtime_notice("질문 입력란 위의 API 키 설정에서 OpenAI 키를 입력해 주세요.")
             return
         try:
             if self._draft_id is None:
@@ -745,6 +765,7 @@ class MainWindow(QMainWindow):
             return
         self._draft_id = None
         self._awaiting_question_id = question_id
+        self._submitted_question = text
         self._answer_text = ""
         self.copy_button.setEnabled(False)
         with self.conversation.keep_scroll(bottom=True):
@@ -786,6 +807,9 @@ class MainWindow(QMainWindow):
             if not self._stream_render_timer.isActive():
                 self._stream_render_timer.start()
         elif isinstance(event, AnswerResult):
+            self._submitted_question = ""
+            self._api_key_issue = ""
+            self._update_api_key_notice()
             self._stream_render_timer.stop()
             answer = event.answer or self._answer_text
             if self._answer_text:
@@ -800,6 +824,7 @@ class MainWindow(QMainWindow):
             self._awaiting_question_id = None
             self._set_question_busy(False)
         elif isinstance(event, AnswerCancelled):
+            self._submitted_question = ""
             self._stream_render_timer.stop()
             if event.partial_answer.startswith(self._answer_text):
                 self._conversation_markdown += event.partial_answer[len(self._answer_text):]
@@ -813,6 +838,7 @@ class MainWindow(QMainWindow):
             self._awaiting_question_id = None
             self._set_question_busy(False)
         elif isinstance(event, AnswerFailed):
+            question, self._submitted_question = self._submitted_question, ""
             self._stream_render_timer.stop()
             if self._answer_text:
                 self._render_streaming_answer(final=True)
@@ -822,6 +848,14 @@ class MainWindow(QMainWindow):
             self._clear_answer_render_range()
             self._awaiting_question_id = None
             self._set_question_busy(False)
+            if event.code in {"llm_api_key_required", "llm_auth_failed", "llm_permission_denied"}:
+                self._api_key_issue = event.message
+                self._update_api_key_notice()
+                if question and not self.question_input.toPlainText():
+                    with QSignalBlocker(self.question_input):
+                        self.question_input.setPlainText(question)
+                        self.question_input.moveCursor(QTextCursor.MoveOperation.End)
+                self.api_key_action.setFocus()
 
     def _append_text(self, text: str, *, scroll_to_bottom: bool = False) -> None:
         self._conversation_markdown += text
@@ -1110,6 +1144,14 @@ class MainWindow(QMainWindow):
         settings.setValue("tutorial/version", 2)
         dialog.deleteLater()
 
+    def _update_api_key_notice(self) -> None:
+        message = self._api_key_issue
+        if self.controller.needs_openai_api_key and not message:
+            message = "질문에 답하려면 OpenAI API 키가 필요합니다."
+        self.api_key_message.setText(message)
+        self.api_key_notice.setVisible(self.controller.uses_real_qa and bool(message))
+        self.api_key_action.setEnabled(self._awaiting_question_id is None)
+
     @Slot()
     def _edit_openai_api_key(self) -> None:
         if self._awaiting_question_id is not None:
@@ -1123,12 +1165,18 @@ class MainWindow(QMainWindow):
         try:
             save_openai_api_key(key)
         except ValueError as exc:
-            self._show_error(str(exc))
+            self._api_key_issue = str(exc)
         except OSError:
-            self._show_error("이 설치 폴더에 API 키를 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요.")
+            self._api_key_issue = "API 키를 저장할 수 없습니다. 설치 폴더의 쓰기 권한을 확인하세요."
         else:
+            self._api_key_issue = ""
             self._show_runtime_notice("OpenAI API 키를 이 PC에 저장했습니다.")
             self._update_buttons()
+            if self.question_input.isEnabled():
+                self.question_input.setFocus()
+            return
+        self._update_api_key_notice()
+        self._show_error(self._api_key_issue)
 
     @Slot()
     def _show_tutorial(self) -> None:
@@ -1150,6 +1198,7 @@ class MainWindow(QMainWindow):
 
     def _set_question_busy(self, busy: bool) -> None:
         self.settings_button.setEnabled(not busy)
+        self.api_key_action.setEnabled(not busy)
         self.question_input.setEnabled(not busy and self.controller.state == SessionState.RUNNING)
         self.send_button.setEnabled(busy or self.controller.state == SessionState.RUNNING)
         self.send_button.setProperty("busy", busy)
@@ -1193,6 +1242,7 @@ class MainWindow(QMainWindow):
                 self._append_text("\n\n응답이 중단되었습니다.\n")
                 self._clear_answer_render_range()
                 self._awaiting_question_id = None
+                self._submitted_question = ""
                 self._set_question_busy(False)
         labels = {
             SessionState.IDLE: "준비됨 — 영역을 선택해 시작하세요",
@@ -1233,6 +1283,7 @@ class MainWindow(QMainWindow):
         self._stream_render_timer.stop()
         self._clear_answer_render_range()
         self.question_input.clear()
+        self._submitted_question = ""
         self._draft_id = None
         self._awaiting_question_id = None
         self._answer_text = ""
@@ -1244,6 +1295,7 @@ class MainWindow(QMainWindow):
     def _update_buttons(self) -> None:
         state = self.controller.state
         self.settings_button.setEnabled(self._awaiting_question_id is None)
+        self._update_api_key_notice()
         can_select_mode = self.controller.can_select_evaluation_mode
         self.evaluation_mode_select.setEnabled(can_select_mode)
         self.evaluation_mode_select.setToolTip("평가 모드" if can_select_mode else "현재 세션의 평가 모드")

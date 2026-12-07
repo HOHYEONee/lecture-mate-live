@@ -85,6 +85,28 @@ class DemoReadinessTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, "llm_auth_failed")
         self.assertNotIn("unit-test-value", str(exc.exception))
 
+    def test_stream_access_error_distinguishes_permission_from_bad_key(self):
+        for provider_code, expected in (
+            ("insufficient_permissions", "llm_permission_denied"),
+            ("invalid_api_key", "llm_auth_failed"),
+        ):
+            with self.subTest(provider_code=provider_code):
+                event = SimpleNamespace(type="error", code=provider_code, message="sensitive-fixture")
+                responses = SimpleNamespace(create=Mock(return_value=iter([event])))
+                client = OpenAIClient(client=SimpleNamespace(responses=responses))
+                with self.assertRaises(LLMError) as exc:
+                    list(client.stream(LLMRequest("", ())))
+                self.assertEqual(exc.exception.code, expected)
+                self.assertFalse(exc.exception.transient)
+                self.assertNotIn("sensitive-fixture", str(exc.exception))
+
+    def test_missing_key_from_a_reused_client_keeps_its_error_code(self):
+        responses = SimpleNamespace(create=Mock(side_effect=LLMError("llm_api_key_required", "missing")))
+        client = OpenAIClient(client=SimpleNamespace(responses=responses))
+        with self.assertRaises(LLMError) as exc:
+            client.stream(LLMRequest("", ()))
+        self.assertEqual(exc.exception.code, "llm_api_key_required")
+
     def test_connection_failure_is_reported_as_transient(self):
         class APIConnectionError(Exception):
             pass

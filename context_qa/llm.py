@@ -221,11 +221,13 @@ class OpenAIClient:
             kwargs["max_output_tokens"] = self.max_output_tokens
         try:
             events = self._client.responses.create(**kwargs)
+        except LLMError:
+            raise
         except Exception as exc:
+            if failure := _openai_access_error(exc):
+                raise failure from None
             if _context_limit(exc):
                 raise LLMError("llm_context_limit", "입력이 모델의 맥락 한도를 초과했습니다.") from None
-            if getattr(exc, "status_code", None) in (401, 403):
-                raise LLMError("llm_auth_failed", "OpenAI 인증에 실패했습니다. CLUE의 API 키 설정과 OpenAI 프로젝트 권한을 확인하세요.") from None
             if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
                 raise LLMError("llm_request_failed", "OpenAI에 연결하지 못했습니다. 인터넷 연결을 확인하세요.", True) from exc
             raise LLMError("llm_request_failed", f"OpenAI 요청을 완료하지 못했습니다 ({type(exc).__name__}).", is_transient(exc)) from None
@@ -258,6 +260,8 @@ class OpenAIClient:
                     completed = True
                 elif kind == "response.failed":
                     error = getattr(event.response, "error", None)
+                    if failure := _openai_access_error(error):
+                        raise failure
                     code = "llm_context_limit" if _context_limit(error) else "llm_response_failed"
                     raise LLMError(code, "OpenAI 응답 생성에 실패했습니다.")
                 elif kind == "response.incomplete":
@@ -266,6 +270,8 @@ class OpenAIClient:
                     code = "llm_context_limit" if reason in _CONTEXT_CODES else "llm_incomplete"
                     raise LLMError(code, reason)
                 elif kind == "error":
+                    if failure := _openai_access_error(event):
+                        raise failure
                     code = "llm_context_limit" if _context_limit(event) else "llm_stream_error"
                     raise LLMError(code, "OpenAI 응답 스트림에 오류가 발생했습니다.")
             if not completed:
@@ -273,11 +279,23 @@ class OpenAIClient:
         except LLMError:
             raise
         except Exception as exc:
+            if failure := _openai_access_error(exc):
+                raise failure from None
             raise LLMError("llm_stream_error", f"OpenAI 응답을 완료하지 못했습니다 ({type(exc).__name__}).", is_transient(exc)) from None
         finally:
             close = getattr(events, "close", None)
             if close is not None:
                 close()
+
+
+def _openai_access_error(error: Any) -> LLMError | None:
+    status = getattr(error, "status_code", None)
+    code = getattr(error, "code", None)
+    if status == 401 or code == "invalid_api_key":
+        return LLMError("llm_auth_failed", "OpenAI 인증에 실패했습니다. API 키를 확인하거나 다시 입력하세요.")
+    if status == 403 or code == "insufficient_permissions":
+        return LLMError("llm_permission_denied", "이 키에 요청 권한이 없습니다. OpenAI 프로젝트와 모델 사용 권한을 확인하세요.")
+    return None
 
 
 _CONTEXT_CODES = {"context_length_exceeded", "context_window_exceeded", "input_too_long"}

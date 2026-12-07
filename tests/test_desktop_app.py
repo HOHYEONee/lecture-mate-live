@@ -45,6 +45,7 @@ from frame_processing.synthetic import SyntheticCapture
 from interface_spec.contracts import (
     AnswerCancelled,
     AnswerDelta,
+    AnswerFailed,
     AnswerResult,
     AudioProcessorAPI,
     CaptureRegion,
@@ -766,13 +767,18 @@ class DesktopControllerTests(unittest.TestCase):
     def test_missing_key_keeps_capture_running_without_opening_key_dialog(self) -> None:
         controller, _, _, context = self.make_controller()
         controller.uses_real_qa = True
-        window = MainWindow(controller)
-        self.addCleanup(window.close)
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            window = MainWindow(controller)
+            window.show()
+            self.addCleanup(window.close)
+            self.assertTrue(window.api_key_notice.isVisible())
+            self.assertTrue(window.api_key_action.isEnabled())
             controller.start_session(CaptureRegion(0, 0, 640, 480), "default")
             self.wait_operation(controller, "start")
             window.question_input.setPlainText("What is shown?")
-            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+            with patch("desktop_app.main_window.QInputDialog.getText") as dialog:
+                QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+            dialog.assert_not_called()
             self.assertIn("API 키 설정", window.conversation.toPlainText())
             self.assertEqual(window.question_input.toPlainText(), "What is shown?")
             self.assertEqual(controller.state, SessionState.RUNNING)
@@ -780,6 +786,54 @@ class DesktopControllerTests(unittest.TestCase):
             self.assertIsNone(window._draft_id)
             controller.stop_session()
             self.wait_operation(controller, "stop")
+
+    def test_auth_error_keeps_the_session_and_restores_question_for_retry(self) -> None:
+        class KeyCheckingContext(MockContextQA):
+            def ask_async(self, request):
+                self.requests.append(request)
+                if os.environ.get("OPENAI_API_KEY") == "replacement-fixture":
+                    result = AnswerResult(request.session_id, request.question_id, "Retry succeeded.", None, (), (), 10, 20)
+                else:
+                    result = AnswerFailed(request.session_id, request.question_id, "llm_auth_failed",
+                                          "OpenAI 인증에 실패했습니다.", 10)
+                self.on_answer_event(result)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENAI_API_KEY": "invalid-fixture"}):
+            controller, _, _, context = self.make_controller(context=KeyCheckingContext())
+            controller.uses_real_qa = True
+            window = MainWindow(controller)
+            window.show()
+            self.addCleanup(window.close)
+            controller.start_session(CaptureRegion(0, 0, 640, 480), "default")
+            self.wait_operation(controller, "start")
+            session_id = controller.session.session_id
+            try:
+                self.assertFalse(window.api_key_notice.isVisible())
+                question = "What is shown?"
+                window.question_input.setPlainText(question)
+                window.send_button.click()
+                self.app.processEvents()
+                self.assertTrue(window.api_key_notice.isVisible())
+                self.assertIn("인증", window.api_key_message.text())
+                self.assertEqual(window.question_input.toPlainText(), question)
+                self.assertEqual(controller.state, SessionState.RUNNING)
+                self.assertEqual(controller.session.session_id, session_id)
+                self.assertIsNone(window._draft_id)
+                with (
+                    patch("desktop_app.settings.PROJECT_ENV_FILE", Path(folder) / ".env"),
+                    patch("desktop_app.main_window.QInputDialog.getText", return_value=("replacement-fixture", True)),
+                ):
+                    window.api_key_action.click()
+                self.assertFalse(window.api_key_notice.isVisible())
+                self.assertEqual(len(context.requests), 1)
+                window.send_button.click()
+                self.app.processEvents()
+                self.assertEqual([request.text for request in context.requests], [question, question])
+                self.assertIn("Retry succeeded.", window.conversation.toPlainText())
+            finally:
+                controller.stop_session()
+                self.wait_operation(controller, "stop")
+                controller.shutdown()
 
     def test_user_bubbles_fit_content_and_reflow_with_the_viewport(self) -> None:
         view = ConversationView()
