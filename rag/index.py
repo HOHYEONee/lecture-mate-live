@@ -97,6 +97,18 @@ class HybridRAGIndex(SentenceChunking):
         self._search_corpus = None
         self._query_vectors = OrderedDict()
 
+    def frozen_search_index(self, session_id, chunks):
+        """Use the existing ranking policy with only the committed snapshot corpus."""
+        index = HybridRAGIndex(
+            embedder=self._embedder, chunk_chars=self._chunk_chars, rrf_k=self._rrf_k,
+            max_chunk_ms=self._max_chunk_ms, tokenizer=self._tokenize, reranker=self._reranker,
+            rerank_candidates=self._rerank_candidates, chunking_mode=self.chunking_mode,
+            long_sentence_ms=self.long_sentence_ms,
+        )
+        index._encoder = self._encoder
+        index.start(session_id, chunks)
+        return index
+
     # [외부 호출 / SQL 읽기는 호출자] DB 등에서 받은 청크의 세션·모델·차원을 검증해 메모리 인덱스를 복원한다.
     @property
     def runtime_settings(self) -> dict:

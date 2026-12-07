@@ -11,6 +11,7 @@ import re
 import shutil
 
 from .analysis import image_file, redact
+from .evaluation import export_final_evaluation
 
 ASSETS = Path(__file__).with_name("assets")
 
@@ -83,6 +84,7 @@ def write_report(data: dict, session: Path, output_root: Path) -> Path:
             frame["asset"] = copied.get(path)
         # Do not expose laptop/desktop absolute image paths in exports.
         frame["image_path"] = frame["asset"]
+    final_evaluation = export_final_evaluation(session, output, data["warnings"])
     data = redact(data)
     data["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
     for name in ("dashboard.css", "dashboard.js"):
@@ -115,6 +117,9 @@ def write_report(data: dict, session: Path, output_root: Path) -> Path:
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     template = (ASSETS / "index.html").read_text(encoding="utf-8")
-    document = template.replace("__SESSION__", html.escape(str(data["summary"]["session_id"]))).replace("__DATA__", payload)
+    evaluation_link = ('<p class="notice"><a href="final_evaluation.html">CLUE 최종 평가 답변 및 사용한 맥락</a></p>'
+                       if final_evaluation else "")
+    document = template.replace("__SESSION__", html.escape(str(data["summary"]["session_id"])))
+    document = document.replace("__EVALUATION_LINK__", evaluation_link).replace("__DATA__", payload)
     (output / "index.html").write_text(document, encoding="utf-8")
     return output

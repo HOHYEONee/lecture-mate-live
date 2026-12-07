@@ -235,6 +235,12 @@ class AudioProcessor:
                 # [다른 파일 / 기본 구현] processor.AudioProcessor._capture → backends.WasapiLoopbackSource.read: 취득 시각이 있는 오디오 블록 읽기.
                 block = self._source.read()
                 if block is not None:
+                    cutoff = getattr(self._clock, "evaluation_audio_cutoff_ms", None)
+                    if cutoff is not None:
+                        samples = max(0, (cutoff - block.start_ms) * SAMPLE_RATE // 1000)
+                        if not samples:
+                            continue
+                        block = replace(block, samples=block.samples[:samples])
                     # [다른 파일] processor.AudioProcessor._capture → chunks.Chunker.feed: 입력 오디오를 5초 주기 청크로 구성.
                     for chunk in self._chunker.feed(block):
                         # [같은 파일] AudioProcessor._capture → AudioProcessor._enqueue: 청크를 전사 대기 큐에 추가.
@@ -318,6 +324,9 @@ class AudioProcessor:
                 self._jobs.task_done()
 
     # [외부 호출] 새 오디오 수집만 중단하고 이미 받은 오디오의 전사는 계속 처리한다.
+    def request_collection_stop(self) -> None:
+        self._halt.set()
+
     def pause(self) -> None:
         with self._lock:
             if self._state in ("idle", "paused", "prepared"):

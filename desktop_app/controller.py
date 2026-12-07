@@ -71,6 +71,7 @@ class DesktopController(QObject):
     busy_changed = Signal(bool)
     model_status_changed = Signal(str)
     error_raised = Signal(str)
+    module_error = Signal(object)
     runtime_notice = Signal(str)
     frame_capture_status_changed = Signal(str)
     operation_completed = Signal(str)
@@ -666,6 +667,7 @@ class DesktopController(QObject):
 
     @Slot(object)
     def _on_module_error(self, error: ModuleError) -> None:
+        self.module_error.emit(error)
         if error.module == ModuleName.FRAME:
             if error.code in {"CAPTURE_WAITING", "CAPTURE_RESUMED"}:
                 if self._session is not None and error.session_id == self._session.session_id:
@@ -704,7 +706,11 @@ def default_controller(parent: QObject | None = None) -> DesktopController:
     return DesktopController(frame, audio, context, parent=parent)
 
 
-def production_controller(parent: QObject | None = None) -> DesktopController:
+def production_controller(parent: QObject | None = None, *,
+                          evaluation_mode: str | None = None,
+                          session_manager: SessionManager | None = None,
+                          on_observation=None, on_context_available=None,
+                          capture_backend=None) -> DesktopController:
     """Compose session modules and defer model loading until the window is shown."""
     from context_qa import create_context_qa
     from frame_processing import FrameProcessor
@@ -712,11 +718,12 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     from .disabled import DisabledAudioProcessor
     from .runtime import AutoFrameClassifier, CPU_WHISPER, GPU_WHISPER, automatic_audio_options
 
-    evaluation_mode = os.environ.get("CLUE_EVALUATION_MODE", "full").strip().lower()
+    evaluation_mode = evaluation_mode or os.environ.get("CLUE_EVALUATION_MODE", "full").strip().lower()
     if evaluation_mode not in EVALUATION_MODES:
         raise ValueError("CLUE_EVALUATION_MODE must be 'full' or 'recent_window'")
     classifier_mode = os.environ.get("CLUE_FRAME_CLASSIFIER", "auto").strip().lower()
-    capture_backend = WindowsWindowCapture()
+    if capture_backend is None:
+        capture_backend = WindowsWindowCapture()
 
     audio_enabled = os.environ.get("CLUE_ENABLE_AUDIO", "1").strip().lower() in {"1", "true", "yes"}
     audio_device = os.environ.get("CLUE_ASR_DEVICE", "auto").strip().lower()
@@ -761,7 +768,7 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
                 raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
 
         frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend,
-                               store_every_frame=recent_window)
+                               store_every_frame=recent_window, on_observation=on_observation)
         embedder, reranker = None, None
         rag_models = []
         if not recent_window and find_spec("sentence_transformers") is not None:
@@ -778,11 +785,13 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
             fake_llm=fake_llm, rag="none" if recent_window else "hybrid", strategy=mode,
             reranker=reranker, embedder=embedder,
             wait_for_capture=frame.wait_for_periodic_delivery if recent_window else None,
+            on_context_available=on_context_available,
         )
         return _ModeModules(frame, context, tuple(rag_models))
 
     modules = make_mode(evaluation_mode)
-    controller = DesktopController(modules.frame, audio, modules.context, parent=parent, evaluation_mode=evaluation_mode)
+    controller = DesktopController(modules.frame, audio, modules.context, session_manager,
+                                   parent=parent, evaluation_mode=evaluation_mode)
     controller._mode_factory = make_mode
     controller._apply_mode(evaluation_mode, modules)
     controller.uses_real_qa = not fake_llm

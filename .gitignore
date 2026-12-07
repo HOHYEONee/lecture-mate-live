@@ -235,6 +235,7 @@ sessions/
 
 # Local analyzer reports, synthetic sessions and visual verification evidence
 /analysis/
+/evaluation_data/
 /synthetic_sessions/
 /analyzer_evidence/
 .env.*

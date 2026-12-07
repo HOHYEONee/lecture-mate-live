@@ -7,6 +7,18 @@ from .llm import FakeLLM, OpenAIClient, Usage
 
 PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing"
 PRICING_DATE = "2026-12-06"
+STANDARD_PRICING = {
+    "models": ("gpt-6.1-sol", "gpt-6.2-sol"),
+    "response_service_tier": "default",
+    "normal_input_usd_per_million": 2,
+    "cache_read_usd_per_million": .1,
+    "cache_write_usd_per_million": 2.5,
+    "cache_write_12h_usd_per_million": 5,
+    "output_usd_per_million": 10,
+    "long_context_input_tokens": 272_000,
+    "long_context_input_multiplier": 2,
+    "long_context_output_multiplier": 1.5,
+}
 
 
 def model_settings(llm) -> dict:
@@ -40,7 +52,8 @@ def capture_attempt(llm, stream, error_code: str | None) -> dict:
 
 
 def _standard_cost(model: str | None, tier: str | None, usage: Usage) -> float | None:
-    if model not in {"gpt-6.1-sol", "gpt-6.2-sol"} or tier != "default":
+    rates = STANDARD_PRICING
+    if model not in rates["models"] or tier != rates["response_service_tier"]:
         return None
     cached, written = usage.cached_input_tokens, usage.cache_write_tokens
     counts = (cached, written, usage.input_tokens, usage.output_tokens)
@@ -51,10 +64,14 @@ def _standard_cost(model: str | None, tier: str | None, usage: Usage) -> float |
     if not 0 <= long_write <= written:
         return None
     normal = usage.input_tokens - cached - written
-    input_rate, output_rate = (2, 1.5) if usage.input_tokens > 272_000 else (1, 1)
+    long_context = usage.input_tokens > rates["long_context_input_tokens"]
+    input_rate = rates["long_context_input_multiplier"] if long_context else 1
+    output_rate = rates["long_context_output_multiplier"] if long_context else 1
     return round((
-        input_rate * (normal * 2 + cached * .1 + (written - long_write) * 2.5 + long_write * 5)
-        + output_rate * usage.output_tokens * 10
+        input_rate * (normal * rates["normal_input_usd_per_million"] + cached * rates["cache_read_usd_per_million"]
+                      + (written - long_write) * rates["cache_write_usd_per_million"]
+                      + long_write * rates["cache_write_12h_usd_per_million"])
+        + output_rate * usage.output_tokens * rates["output_usd_per_million"]
     ) / 1_000_000, 10)
 
 

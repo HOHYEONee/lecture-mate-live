@@ -4,7 +4,9 @@ import base64
 import os
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterator, Protocol, TypeAlias
 
@@ -41,13 +43,33 @@ class Usage:
     cached_input_tokens: int | None = None
     cache_write_tokens: int | None = None
     cache_write_12h_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class LLMError(Exception):
-    def __init__(self, code: str, message: str, transient: bool = False) -> None:
+    def __init__(self, code: str, message: str, transient: bool = False,
+                 retry_after_s: float | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.transient = transient
+        self.retry_after_s = retry_after_s
+
+
+def retry_after_seconds(exc: BaseException) -> float | None:
+    headers = getattr(getattr(exc, "response", None), "headers", {})
+    try:
+        if milliseconds := headers.get("retry-after-ms"):
+            seconds = float(milliseconds) / 1000
+            return max(0., seconds) if isfinite(seconds) else None
+        if value := headers.get("retry-after"):
+            try:
+                seconds = float(value)
+                return max(0., seconds) if isfinite(seconds) else None
+            except ValueError:
+                return max(0., parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
 
 
 TRANSIENT_ERROR_NAMES = frozenset(
@@ -225,6 +247,9 @@ class OpenAIClient:
         return [{"role": "user", "content": content}]
 
     def stream(self, request: LLMRequest) -> LLMStream:
+        return self.stream_timed(request)
+
+    def stream_timed(self, request: LLMRequest, on_request=None) -> LLMStream:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "instructions": request.instructions,
@@ -238,6 +263,8 @@ class OpenAIClient:
         if self.max_output_tokens:
             kwargs["max_output_tokens"] = self.max_output_tokens
         try:
+            if on_request is not None:
+                on_request()
             events = self._client.responses.create(**kwargs)
         except LLMError:
             raise
@@ -248,11 +275,12 @@ class OpenAIClient:
                 raise LLMError("llm_context_limit", "입력이 모델의 맥락 한도를 초과했습니다.") from None
             if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
                 raise LLMError("llm_request_failed", "OpenAI에 연결하지 못했습니다. 인터넷 연결을 확인하세요.", True) from exc
-            raise LLMError("llm_request_failed", f"OpenAI 요청을 완료하지 못했습니다 ({type(exc).__name__}).", is_transient(exc)) from None
+            raise LLMError("llm_request_failed", f"OpenAI 요청을 완료하지 못했습니다 ({type(exc).__name__}).",
+                           is_transient(exc), retry_after_seconds(exc)) from None
         stream = _GeneratorStream()
-        return stream._bind(self._read(events, stream))
+        return stream._bind(self._read(events, stream, evaluation_retry=on_request is not None))
 
-    def _read(self, events: Any, stream: _GeneratorStream) -> Iterator[str]:
+    def _read(self, events: Any, stream: _GeneratorStream, *, evaluation_retry: bool = False) -> Iterator[str]:
         completed = False
         try:
             for event in events:
@@ -271,6 +299,7 @@ class OpenAIClient:
                             getattr(details, "cached_tokens", None),
                             getattr(details, "cache_write_tokens", None),
                             getattr(writes, "ttl_12h_tokens", None),
+                            getattr(getattr(usage, "output_tokens_details", None), "reasoning_tokens", None),
                         )
                 if kind == "response.output_text.delta":
                     yield event.delta
@@ -281,7 +310,10 @@ class OpenAIClient:
                     if failure := _openai_access_error(error):
                         raise failure
                     code = "llm_context_limit" if _context_limit(error) else "llm_response_failed"
-                    raise LLMError(code, "OpenAI 응답 생성에 실패했습니다.")
+                    raise LLMError(code, "OpenAI 응답 생성에 실패했습니다.",
+                                   evaluation_retry and getattr(error, "code", None) in {
+                                       "server_error", "rate_limit_exceeded",
+                                   })
                 elif kind == "response.incomplete":
                     details = getattr(event.response, "incomplete_details", None)
                     reason = str(getattr(details, "reason", "incomplete"))
@@ -299,7 +331,8 @@ class OpenAIClient:
         except Exception as exc:
             if failure := _openai_access_error(exc):
                 raise failure from None
-            raise LLMError("llm_stream_error", f"OpenAI 응답을 완료하지 못했습니다 ({type(exc).__name__}).", is_transient(exc)) from None
+            raise LLMError("llm_stream_error", f"OpenAI 응답을 완료하지 못했습니다 ({type(exc).__name__}).",
+                           is_transient(exc), retry_after_seconds(exc)) from None
         finally:
             close = getattr(events, "close", None)
             if close is not None:

@@ -89,6 +89,54 @@ def prompt_style_settings() -> dict:
     }
 
 
+def build_restricted_prompt(
+    request: QuestionRequest, selection: ContextSelection, session_dir: Path, *,
+    condition: str, time_style: str, plain_math: bool,
+) -> PromptBundle:
+    """Give each restricted condition a positive list of permitted content."""
+    lines = COMMON_INSTRUCTIONS.splitlines()
+    instructions = "\n".join(lines[:2])
+    parts: list[ContentPart] = []
+    frames: list[str] = []
+    segments: list[TranscriptSegment] = []
+
+    def stamp(ms: int) -> str:
+        if time_style == "relative":
+            minutes = round((request.submitted_ms - ms) / 60_000)
+            return f"약 {minutes}분 전" if minutes >= 1 else "1분 이내"
+        return format_ms(ms)
+
+    if condition == "b":
+        instructions += "\n\n" + "\n".join(lines[3:]).replace(
+            "강의 화면 이미지와 강의 전사", "강의 전사"
+        ).replace('"화면에 따르면", ', "").replace(CITE_ABSOLUTE, CITE_BY_STYLE[time_style])
+        for title, values in (
+            ("관련 과거 전사", selection.past_transcripts), ("최근 강의 전사", selection.recent_transcripts),
+        ):
+            if values:
+                parts.append(TextPart(f"## {title}\n" + _transcript_lines(values, stamp)))
+                segments.extend(values)
+    if condition == "c":
+        instructions += (
+            "\n\n제공된 강의 화면 이미지를 근거로 사용하고, 근거와 일반 지식을 구분하세요. "
+            "관련 화면을 확인할 수 없으면 그렇게 답하세요. 화면은 시간순이며 현재 화면을 가리키면 가장 최근 화면을 우선하세요."
+        )
+        for frame in selection.recent_frames:
+            path = _resolve(session_dir, frame.image_path)
+            if path is None:
+                raise FileNotFoundError("스냅샷의 화면 파일이 누락되었습니다.")
+            parts.extend((TextPart(f"[정기 캡처 화면, {stamp(frame.first_timestamp_ms)}]"), ImagePart(path)))
+            frames.append(frame.frame_id)
+    if plain_math:
+        instructions += PLAIN_MATH_RULE
+    parts.append(TextPart(request.text))
+    return PromptBundle(
+        LLMRequest(instructions, tuple(parts)), tuple(frames), tuple(s.segment_id for s in segments),
+        transcript_start_ms=min((s.start_ms for s in segments), default=None),
+        transcript_end_ms=max((s.end_ms for s in segments), default=None),
+    )
+
+
 def build_prompt(
     request: QuestionRequest,
     selection: ContextSelection,
@@ -97,6 +145,7 @@ def build_prompt(
     recent_window: bool = False,
     time_style: str | None = None,
     plain_math: bool | None = None,
+    verbatim_question: bool = False,
 ) -> PromptBundle:
     session_dir = Path(session_dir)
     settings = prompt_style_settings()
@@ -179,9 +228,10 @@ def build_prompt(
         parts.append(TextPart("## 이전 대화\n" + "\n".join(lines)))
 
     question_stamp = "지금" if style == "relative" else f"제출 시각 {format_ms(request.submitted_ms)}"
+    question_text = request.text if verbatim_question else request.text.strip()
     parts.append(
         TextPart(
-            f"## 학생 질문 ({question_stamp})\n{request.text.strip()}"
+            f"## 학생 질문 ({question_stamp})\n{question_text}"
             + ("" if recent_window else f"\n\n(새 주제 번호: {selection.next_tag})")
         )
     )

@@ -78,6 +78,7 @@ class ContextQAService:
         rag: RAGIndexAPI | None = None,
         max_frames: int | None = None,
         wait_for_capture: Callable[[float], bool] | None = None,
+        on_context_available: Callable[[tuple], None] | None = None,
     ) -> None:
         self._llm = llm
         self._max_frames = max_frames or env_int("CLUE_MAX_FRAMES", DEFAULT_MAX_FRAMES)
@@ -91,6 +92,7 @@ class ContextQAService:
         self._rag_thread: threading.Thread | None = None
         self._strategy = strategy
         self._wait_for_capture = wait_for_capture
+        self._on_context_available = on_context_available
         self._session_settings: dict = {}
         self._recent_window_ms = recent_window_ms
         self._batch_size = batch_size
@@ -117,6 +119,10 @@ class ContextQAService:
     @property
     def rag(self) -> RAGIndexAPI | None:
         return self._rag if self._rag_active else None
+
+    @property
+    def session_settings(self) -> dict:
+        return dict(self._session_settings)
 
     def start(
         self,
@@ -306,6 +312,8 @@ class ContextQAService:
         assert self._store is not None
         try:
             self._store.add_chunks(chunks)
+            if self._on_context_available is not None:
+                self._on_context_available(chunks)
         except Exception as exc:
             ids = ", ".join(c.chunk_id for c in chunks)
             self._report("db_write_failed", f"chunks {ids}: {exc}", recoverable=False)
@@ -572,12 +580,17 @@ class ContextQAService:
         except Exception:
             pass
         else:
+            if self._on_context_available is not None:
+                self._on_context_available(tuple(batch))
             self._enqueue_rag(result.new_transcripts)
             return
         for event in batch:
             try:
-                if self._store.add_event(event) and isinstance(event, TranscriptSegment):
-                    self._enqueue_rag((event,))
+                if self._store.add_event(event):
+                    if self._on_context_available is not None:
+                        self._on_context_available((event,))
+                    if isinstance(event, TranscriptSegment):
+                        self._enqueue_rag((event,))
             except Exception as exc:
                 self._report(
                     "db_write_failed",

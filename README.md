@@ -22,6 +22,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 
 평가 시에는 앱 상단의 모드 메뉴에서 **Recent-window**를 선택합니다. 세션별 응답 시간, 토큰·비용, 프레임 저장량과 선택한 맥락은 분석기에서 확인할 수 있습니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
 
+Q01~Q15 등록, 내부 다섯 조건 비교, Hovie 수동 등록은 별도의 **최종 평가 프로그램**에서 진행합니다. 설치한 저장소 루트에서 아래 명령을 실행합니다. [최종 평가 프로토콜과 데이터 구조](docs/final-evaluation.md)
+
+```powershell
+& .\.venv312\Scripts\python.exe -m final_evaluation
+```
+
 설치 옵션과 환경 진단은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md), 실행 모드와 환경변수는 [통합 실행 안내](docs/integration-runtime.md), 전체 시연 순서는 [멘토링 시연 진행서](docs/mentoring-demo.md)에 정리되어 있습니다.
 
 ## 기능과 데이터 흐름

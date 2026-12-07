@@ -76,7 +76,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 - `frame_processing/recent_window.py`는 정기 저장 정책입니다. 공통 취득·저장과 `FrameProcessor`의 스케줄링 및 pause/resume/stop을 공유합니다.
 - `context_qa/recent_window.py`는 시간 기반 선택 정책입니다. `ContextQAService`가 전략에 맞는 선택기를 호출하고 프롬프트·LLM 어댑터·평가지표 저장을 공유합니다.
-- `desktop_app/controller.py`의 `production_controller()`는 모드를 조립합니다. 평가 전략 변경 시 이 지점과 `begin_question()`/`submit_question()`, 세션 시작 시 설정 저장, 캡처 완료와 큐 반영 요청의 연결을 확인합니다. Ablation 전략을 추가할 때는 여기서 프레임 정책과 선택기를 조합하고 고유한 전략 값을 저장합니다.
+- `desktop_app/controller.py`의 `production_controller()`는 모드를 조립합니다. 일반 앱의 `begin_question()`과 `submit_question()`은 기존 단일 조건 흐름을 유지합니다. [최종 평가 전용 실행](final-evaluation.md)에서는 동일한 Baseline 샘플러를 공통 스냅샷에 적용하고 조건별 결과를 별도 기록합니다.
 - 현재 테스트는 원격 `main`의 `0b76496` 기준입니다. 12월 7일 최종 통합 이후 같은 명령으로 회귀 검증을 다시 실행하고 두 모드에서 실제 장치와 동일 질문을 확인합니다.
 
 ## 알려진 한계

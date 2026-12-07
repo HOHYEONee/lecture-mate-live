@@ -25,7 +25,7 @@ def select_recent_window(request: QuestionRequest, store: ContextStore, *,
         question_type=None,
         snapshots=(),
         past_frames=(),
-        recent_frames=_sample(frames),
+        recent_frames=sample_frames(frames),
         recent_transcripts=store.transcripts_between(None, until, cutoff_source_audio=True),
         past_transcripts=(),
         t_star_ms=None,
@@ -33,7 +33,7 @@ def select_recent_window(request: QuestionRequest, store: ContextStore, *,
     )
 
 
-def _sample(frames: tuple[StoredFrame, ...]) -> tuple[StoredFrame, ...]:
+def sample_frames(frames: tuple[StoredFrame, ...]) -> tuple[StoredFrame, ...]:
     if len(frames) <= MAX_FRAMES:
         return frames
     times = [

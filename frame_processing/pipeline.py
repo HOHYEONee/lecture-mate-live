@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 from threading import Lock
-from time import perf_counter
-from typing import Protocol
+from time import monotonic_ns, perf_counter
+from typing import Callable, Protocol
 
 import numpy as np
 
@@ -39,6 +39,7 @@ class Observation:
     timestamp_ms: int
     seq: int
     timestamp_ns: int | None = None
+    acquired_ns: int | None = None
 
 
 class FrameCapture:
@@ -63,6 +64,7 @@ class FrameCapture:
             timestamp = None
             try:
                 raw = self.backend.grab(self.region)
+                acquired_ns = monotonic_ns() if precise else None
                 read_ns = getattr(self.clock, "now_ns", None) if precise else None
                 timestamp_ns = read_ns() if read_ns is not None else None
                 timestamp = self.clock.now_ms() if timestamp_ns is None else timestamp_ns // 1_000_000
@@ -71,7 +73,7 @@ class FrameCapture:
                 if (not getattr(self.backend, "dynamic_dimensions", False)
                         and pixels.shape[:2] != (self.region.height, self.region.width)):
                     raise ValueError("backend image size differs from CaptureRegion")
-                return Observation(pixels, timestamp, self._seq, timestamp_ns)
+                return Observation(pixels, timestamp, self._seq, timestamp_ns, acquired_ns)
             except WindowMinimizedError:
                 raise
             except Exception as exc:
@@ -91,10 +93,12 @@ class FramePipeline(FrameCapture):
 
     def __init__(self, session_id: str, region: CaptureRegion, clock: SessionClockView,
                  backend: CaptureBackend, store: FrameStore, comparator: SSIMComparator,
-                 classifier: FrameClassifier) -> None:
+                 classifier: FrameClassifier,
+                 on_observation: Callable[[Observation], bool] | None = None) -> None:
         super().__init__(session_id, region, clock, backend, store)
         self.comparator = comparator
         self.classifier = classifier
+        self.on_observation = on_observation
         self._classification_failures = 0
         self._previous: np.ndarray | None = None
         self._representative: np.ndarray | None = None
@@ -105,10 +109,12 @@ class FramePipeline(FrameCapture):
             self.region = region
             self._previous = self._representative = self._record = None
 
-    def periodic(self) -> FrameRecord:
+    def periodic(self) -> FrameRecord | None:
         with self._periodic:
             started = perf_counter()
-            observation = self._acquire()
+            observation = self._acquire(precise=self.on_observation is not None)
+            if self.on_observation is not None and not self.on_observation(observation):
+                return None
             acquired = perf_counter()
             try:
                 current = self.comparator.prepare(observation.pixels)
@@ -158,6 +164,7 @@ class FramePipeline(FrameCapture):
             record = FrameRecord(
                 self.session_id, frame_id, observation.seq, observation.timestamp_ms,
                 path, frame_type, FrameSource.PERIODIC, group_id, decision,
+                timestamp_ns=observation.timestamp_ns,
             )
             # Only commit P/R after a successful save and a validated Record.
             self._previous = current

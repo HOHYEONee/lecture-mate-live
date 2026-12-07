@@ -19,7 +19,7 @@ from .classification import (
     FrameClassifier, PlusLClassifier, SERVICE_LAYOUT_MODEL, UnrecoverableClassificationError,
 )
 from .comparison import DEFAULT_GROUP_THRESHOLD, DEFAULT_REPRESENTATIVE_THRESHOLD, SSIMComparator
-from .pipeline import FramePipeline, FrameProcessingError
+from .pipeline import FramePipeline, FrameProcessingError, Observation
 from .recent_window import RecentWindowCapture
 from .storage import JPEGFrameStore
 
@@ -42,7 +42,8 @@ class FrameProcessor(FrameProcessorAPI):
                  classifier_factory: Callable[[], FrameClassifier] | None = None,
                  interval_s: float = 1.0,
                  queue_timeout_s: float = .2, comparison_max_side: int | None = 960,
-                 jpeg_quality: int = 90, store_every_frame: bool = False) -> None:
+                 jpeg_quality: int = 90, store_every_frame: bool = False,
+                 on_observation: Callable[[Observation], bool] | None = None) -> None:
         if not isfinite(interval_s) or interval_s <= 0:
             raise ValueError("interval_s must be finite and positive")
         if not isfinite(queue_timeout_s) or queue_timeout_s < 0:
@@ -50,6 +51,7 @@ class FrameProcessor(FrameProcessorAPI):
         if not 1 <= jpeg_quality <= 100:
             raise ValueError("jpeg_quality must be in [1, 100]")
         self._store_every_frame = store_every_frame
+        self._on_observation = on_observation
         if store_every_frame:
             self._comparator = None
         elif ssim_threshold is not None:
@@ -140,7 +142,8 @@ class FrameProcessor(FrameProcessorAPI):
                         raise FrameProcessingError("PROCESSING_FAILED",
                                                    f"frame classifier initialization failed: {exc}") from exc
                     self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
-                                                   store, self._comparator, self._classifier)
+                                                   store, self._comparator, self._classifier,
+                                                   self._on_observation)
                 self._queue, self._on_error = output_queue, on_error
                 self._running, self._closing, self._prepared = True, False, False
                 self._fault = self._pending = None
@@ -203,12 +206,16 @@ class FrameProcessor(FrameProcessorAPI):
                     self._warmed_size = size
             self._classifier = classifier
 
+    def stop_new_captures(self) -> None:
+        with self._cv:
+            self._running = self._prepared = False
+            self._cv.notify_all()
+
     def pause(self) -> None:
         with self._cv:
             if self._pipeline is None:
                 return
-            self._running = self._prepared = False
-            self._cv.notify_all()
+            self.stop_new_captures()
             while self._periodic_busy or self._snapshots:
                 self._cv.wait()
 
@@ -283,12 +290,19 @@ class FrameProcessor(FrameProcessorAPI):
             raise error
 
     def capture_now(self, source: FrameSource) -> FrameRecord | None:
+        return self._capture_now(source)
+
+    def capture_evaluation_submit(self) -> FrameRecord | None:
+        return self._capture_now(FrameSource.QUESTION_SUBMIT, allow_paused=True)
+
+    def _capture_now(self, source: FrameSource, *, allow_paused: bool = False) -> FrameRecord | None:
         if self._store_every_frame:
             raise RuntimeError("this capture strategy uses periodic frames only")
         if source not in (FrameSource.QUESTION_START, FrameSource.QUESTION_SUBMIT):
             raise ValueError("capture_now accepts only QUESTION_START or QUESTION_SUBMIT")
         with self._cv:
-            if not self._running or self._closing or self._fault is not None:
+            if (self._pipeline is None or (not self._running and not allow_paused)
+                    or self._closing or self._fault is not None):
                 raise RuntimeError("question capture requires a running frame session")
             pipeline = self._pipeline
             callback = self._on_error
@@ -364,6 +378,8 @@ class FrameProcessor(FrameProcessorAPI):
             capture_status = None
             try:
                 record = pipeline.periodic()
+                if record is None:
+                    continue
                 if was_minimized:
                     capture_status = FrameProcessingError("CAPTURE_RESUMED", "대상 창의 화면 수집을 재개했습니다.")
                 if first_frame:

@@ -265,7 +265,8 @@ class WasapiLoopbackSource:
     def _callback(self, data, frame_count, timing, status):
         import pyaudiowpatch as pa
         # [다른 파일 / 기본 구현] backends.WasapiLoopbackSource._callback → clock.SessionClock.now_ms: 공통 시계의 현재 세션 시각 확인.
-        start = max(0, round(self._clock.now_ms() + 1000 * (
+        clock_ms = getattr(self._clock, "audio_capture_ms", self._clock.now_ms)
+        start = max(0, round(clock_ms() + 1000 * (
             timing["input_buffer_adc_time"] - timing["current_time"]
         )))
         try:

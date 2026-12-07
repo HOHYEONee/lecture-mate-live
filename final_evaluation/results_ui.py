@@ -1,0 +1,214 @@
+"""Open and export saved runs, and enter manually measured Hovie results."""
+
+import json
+from pathlib import Path
+import sqlite3
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from .dataset import QIDS, TYPES, atomic_json
+from .storage import DB_NAME, LABELS, RunStore, available_after_cutoff, read_run, read_run_header
+
+
+class ResultsTab(QWidget):
+    def __init__(self, sessions: Path) -> None:
+        super().__init__()
+        self.sessions = sessions
+        self.folder = None
+        self.active_folder = None
+        self.record = None
+        layout = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.runs = QComboBox()
+        self.runs.currentIndexChanged.connect(self._load)
+        refresh = QPushButton("목록 새로 고침")
+        refresh.clicked.connect(self.refresh)
+        self.export = QPushButton("원본 결과 JSON 내보내기")
+        self.export.clicked.connect(self._export)
+        self.hovie = QPushButton("Hovie 답변 등록")
+        self.hovie.clicked.connect(self._hovie)
+        for widget in (self.runs, refresh, self.export, self.hovie):
+            bar.addWidget(widget)
+        layout.addLayout(bar)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.questions = QComboBox()
+        self.questions.addItems(QIDS)
+        self.questions.currentIndexChanged.connect(self._render)
+        layout.addWidget(self.questions)
+        views = QTabWidget()
+        self.answers, self.details = QPlainTextEdit(), QPlainTextEdit()
+        for name, widget in (("답변", self.answers), ("지표·사용한 맥락", self.details)):
+            widget.setReadOnly(True)
+            views.addTab(widget, name)
+        layout.addWidget(views)
+        self.refresh()
+
+    def refresh(self, selected=None) -> None:
+        selected = selected or self.folder
+        files = sorted(self.sessions.glob(f"*/{DB_NAME}"), key=lambda p: p.stat().st_mtime, reverse=True)
+        self.runs.blockSignals(True)
+        self.runs.clear()
+        for path in files:
+            try:
+                run = read_run_header(path.parent)
+                dataset = run["dataset"]
+                name = f"{dataset['lecture_id']} · {run['started_at'][:19].replace('T', ' ')} UTC · {path.parent.name[:8]}"
+            except Exception:
+                name = f"읽기 오류 · {path.parent.name}"
+            self.runs.addItem(name, str(path.parent))
+        index = self.runs.findData(str(selected))
+        self.runs.setCurrentIndex(max(0, index))
+        self.runs.blockSignals(False)
+        self._load()
+
+    def _load(self) -> None:
+        path = self.runs.currentData()
+        self.folder = Path(path) if path else None
+        self.record = None
+        if self.folder is not None:
+            try:
+                self.record = read_run(self.folder)
+            except Exception as exc:
+                self.status.setText(f"저장된 결과를 읽을 수 없습니다. {type(exc).__name__}")
+        else:
+            self.status.setText("저장된 평가 실행이 없습니다.")
+        self._render()
+
+    def _render(self) -> None:
+        qid = self.questions.currentText()
+        self.export.setEnabled(self.record is not None)
+        self.hovie.setEnabled(self.record is not None)
+        if self.record is None:
+            self.answers.clear()
+            self.details.clear()
+            return
+        run = self.record
+        dataset_question = run["dataset"]["questions"][max(0, self.questions.currentIndex())]
+        status = {"running": "진행 중", "completed": "내부 평가 완료", "interrupted": "평가 중단"}.get(
+            run["status"], run["status"]
+        )
+        if run["status"] == "running" and self.folder != self.active_folder:
+            status = "비정상 종료 · 맥락을 다시 이어갈 수 없습니다"
+        self.status.setText(f"{status}  /  내부 답변 {sum(row['status'] == 'saved' for row in run['conditions'])}/75"
+                            f"  /  Hovie 기본 {sum(row['variant'] == 'base_5s' for row in run['hovie'])}/15"
+                            f"  /  버전 {run['dataset']['version'][:12]}")
+        question = next((row for row in run["questions"] if row["question_id"] == qid), None)
+        conditions = [row for row in run["conditions"] if row["question_id"] == qid]
+        hovie = [row for row in run["hovie"] if row["question_id"] == qid]
+        answer_rows = [f"{qid} · {dataset_question['question']}"]
+        for row in conditions:
+            result = row["result"] or {}
+            answer_rows.append(f"{LABELS[row['condition_id']]} · {row['status']}\n{result.get('answer') or result.get('error_code') or ''}")
+        for row in hovie:
+            variant = "Hovie 기본 · 5초" if row["variant"] == "base_5s" else "Hovie 추가 · 30초"
+            answer_rows.append(f"{variant}\n{row['record']['answer'] or '답변 실패'}")
+        self.answers.setPlainText("\n\n".join(answer_rows))
+        ids = {row["answer_id"] for row in conditions}
+        self.details.setPlainText(json.dumps(
+            {"question": summarize_snapshot(question, run["availability"]), "conditions": conditions,
+             "hovie": hovie, "attempts": [a for a in run["attempts"] if a["answer_id"] in ids]},
+            indent=2, ensure_ascii=False,
+        ))
+
+    def _export(self) -> None:
+        name, _ = QFileDialog.getSaveFileName(self, "원본 결과 JSON 내보내기",
+                                              f"clue_evaluation_{self.record['run_id'][:8]}.json", "JSON (*.json)")
+        if name:
+            try:
+                atomic_json(Path(name), read_run(self.folder))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "내보내기 실패", str(exc))
+
+    def _hovie(self) -> None:
+        dialog = HovieDialog(self.record, max(0, self.questions.currentIndex()), self.folder, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._load()
+
+
+def summarize_snapshot(question, availability):
+    if question is None:
+        return None
+    snapshot = question["snapshot"]
+    return {**question, "snapshot": {
+        **snapshot, "chunks": [{k: v for k, v in c.items() if k != "embedding"} for c in snapshot["chunks"]],
+        "available_after_cutoff": available_after_cutoff(snapshot, availability),
+    }}
+
+
+class HovieDialog(QDialog):
+    def __init__(self, run, index, folder, parent) -> None:
+        super().__init__(parent)
+        self.run, self.store = run, RunStore(folder)
+        self.setWindowTitle("Hovie 외부 평가")
+        self.resize(650, 440)
+        form = QFormLayout(self)
+        self.question = QComboBox()
+        self.question.addItems(QIDS)
+        self.question.setCurrentIndex(index)
+        self.variant = QComboBox()
+        self.text = QLabel()
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
+        self.text.setWordWrap(True)
+        self.answer, self.notes = QPlainTextEdit(), QPlainTextEdit()
+        self.first, self.total, self.wait = QLineEdit(), QLineEdit(), QLineEdit()
+        self.failed = QCheckBox("답변 실패")
+        self.instructions = QLabel()
+        self.instructions.setWordWrap(True)
+        for title, widget in (
+            ("문항", self.question), ("평가 종류", self.variant), ("질문·실행 조건", self.text),
+            ("답변 원문", self.answer), ("첫 응답 시간 (초)", self.first), ("전체 응답 시간 (초)", self.total),
+            ("질문 전 실제 대기 (초)", self.wait), ("특이사항", self.notes), ("", self.failed),
+            ("", self.instructions),
+        ):
+            form.addRow(title, widget)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        form.addWidget(buttons)
+        self.question.currentIndexChanged.connect(self._variants)
+        self.variant.currentIndexChanged.connect(self._fill)
+        self._variants()
+
+    def _variants(self) -> None:
+        q = self.run["dataset"]["questions"][self.question.currentIndex()]
+        self.text.setText(f"{q['question_type']} · {q['reference_time']}\n{q['trigger_condition']}\n{q['question']}")
+        self.variant.blockSignals(True)
+        self.variant.clear()
+        self.variant.addItem("기본 평가 · 5초", "base_5s")
+        if q["question_type"] == TYPES[-1]:
+            self.variant.addItem("최신 맥락 추가 평가 · 30초", "additional_30s")
+        self.variant.blockSignals(False)
+        self._fill()
+
+    def _fill(self) -> None:
+        qid, variant = self.question.currentText(), self.variant.currentData()
+        entry = next((x["record"] for x in self.run["hovie"] if x["question_id"] == qid and x["variant"] == variant), {})
+        self.answer.setPlainText(entry.get("answer", ""))
+        self.notes.setPlainText(entry.get("notes", ""))
+        self.failed.setChecked(entry.get("failed", False))
+        for field, key in ((self.first, "first_response_s"), (self.total, "total_response_s"), (self.wait, "question_wait_s")):
+            value = entry.get(key)
+            field.setText("" if value is None else str(value))
+        target = 30 if variant == "additional_30s" else 5
+        self.wait.setPlaceholderText(str(target))
+        self.instructions.setText(
+            "앞선 5초 평가의 답변이나 대화가 영향을 주지 않도록 독립된 환경에서 30초 후 질문하세요."
+            if target == 30 else "동일한 강의 맥락에서 5초 대기 후 질문하세요."
+        )
+
+    def _save(self) -> None:
+        try:
+            numbers = tuple(float(field.text()) if field.text().strip() else None
+                            for field in (self.first, self.total, self.wait))
+            self.store.save_hovie(self.question.currentText(), self.variant.currentData(), self.answer.toPlainText(),
+                                  *numbers, self.notes.toPlainText(), self.failed.isChecked())
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Hovie 기록 저장 실패", str(exc))
+            return
+        self.accept()
