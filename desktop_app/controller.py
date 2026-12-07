@@ -47,7 +47,7 @@ log = logging.getLogger(__name__)
 class _QuestionDraft:
     question_id: str
     input_started_ms: int
-    input_frame: FrameRecord
+    input_frame: FrameRecord | None
 
 
 class DesktopController(QObject):
@@ -58,6 +58,7 @@ class DesktopController(QObject):
     model_status_changed = Signal(str)
     error_raised = Signal(str)
     runtime_notice = Signal(str)
+    frame_capture_status_changed = Signal(str)
     operation_completed = Signal(str)
     answer_event_received = Signal(object)
     _module_answer_received = Signal(object)
@@ -539,6 +540,14 @@ class DesktopController(QObject):
 
     @Slot(object)
     def _on_module_error(self, error: ModuleError) -> None:
+        if error.module == ModuleName.FRAME:
+            if error.code in {"CAPTURE_WAITING", "CAPTURE_RESUMED"}:
+                if self._session is not None and error.session_id == self._session.session_id:
+                    self.frame_capture_status_changed.emit(error.code)
+                return
+            if (error.code == "CAPTURE_FAILED" and self._session is not None
+                    and error.session_id == self._session.session_id):
+                self.frame_capture_status_changed.emit(error.code)
         log.warning("module=%s code=%s recoverable=%s", error.module.value, error.code, error.recoverable)
         self.error_raised.emit(f"{error.module.value} [{error.code}]: {error.message}")
         if error.code == "ASR_BACKLOG":

@@ -190,9 +190,8 @@ def _visual_around(window, t_star: int, limit: int) -> tuple[StoredFrame, ...]:
 
 
 def _snapshots(request: QuestionRequest) -> tuple[FrameRecord, ...]:
-    if request.input_frame.frame_id == request.submit_frame.frame_id:
-        return (request.submit_frame,)
-    return (request.input_frame, request.submit_frame)
+    frames = {frame.frame_id: frame for frame in (request.input_frame, request.submit_frame) if frame is not None}
+    return tuple(frames.values())
 
 
 def _chronological(frames) -> tuple[StoredFrame, ...]:

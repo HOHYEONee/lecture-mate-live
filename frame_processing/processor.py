@@ -14,7 +14,7 @@ from interface_spec.contracts import (
     IngestEvent, ModuleError, ModuleName, SessionClockView,
 )
 
-from .capture import CaptureBackend, MSSCapture
+from .capture import CaptureBackend, MSSCapture, WindowMinimizedError
 from .classification import (
     FrameClassifier, PlusLClassifier, SERVICE_LAYOUT_MODEL, UnrecoverableClassificationError,
 )
@@ -239,7 +239,7 @@ class FrameProcessor(FrameProcessorAPI):
             self._report(error, pipeline.session_id, callback)
             raise error
 
-    def capture_now(self, source: FrameSource) -> FrameRecord:
+    def capture_now(self, source: FrameSource) -> FrameRecord | None:
         if source not in (FrameSource.QUESTION_START, FrameSource.QUESTION_SUBMIT):
             raise ValueError("capture_now accepts only QUESTION_START or QUESTION_SUBMIT")
         with self._cv:
@@ -251,6 +251,8 @@ class FrameProcessor(FrameProcessorAPI):
         error = None
         try:
             record = pipeline.snapshot(source)
+        except WindowMinimizedError:
+            return None
         except FrameProcessingError as exc:
             error = exc
         except Exception as exc:
@@ -286,7 +288,8 @@ class FrameProcessor(FrameProcessorAPI):
             try:
                 self._report_context.active = True
                 callback(ModuleError(session_id, ModuleName.FRAME, error.code, str(error),
-                                     error.code == "QUEUE_FULL", error.timestamp_ms))
+                                     error.code in {"QUEUE_FULL", "CAPTURE_WAITING", "CAPTURE_RESUMED"},
+                                     error.timestamp_ms))
             except Exception:
                 log.exception("frame error callback failed")
             finally:
@@ -294,6 +297,7 @@ class FrameProcessor(FrameProcessorAPI):
 
     def _worker(self) -> None:
         first_frame = True
+        was_minimized = False
         while True:
             with self._cv:
                 while not self._closing and not self._running:
@@ -308,8 +312,12 @@ class FrameProcessor(FrameProcessorAPI):
                 pipeline = self._pipeline
                 callback = self._on_error
             error = None
+            minimized = False
+            capture_status = None
             try:
                 record = pipeline.periodic()
+                if was_minimized:
+                    capture_status = FrameProcessingError("CAPTURE_RESUMED", "대상 창의 화면 수집을 재개했습니다.")
                 if first_frame:
                     log.info("recording session=%s first_frame_saved_perf_s=%.6f first_frame_session_ms=%d",
                              pipeline.session_id, perf_counter(), record.timestamp_ms)
@@ -321,6 +329,10 @@ class FrameProcessor(FrameProcessorAPI):
                         self._pending = record
                     error = FrameProcessingError("QUEUE_FULL", "ingest queue full; capture halted with one pending frame",
                                                  record.timestamp_ms)
+            except WindowMinimizedError as exc:
+                minimized = True
+                if not was_minimized:
+                    capture_status = FrameProcessingError("CAPTURE_WAITING", str(exc))
             except FrameProcessingError as exc:
                 error = exc
             except Exception as exc:
@@ -337,6 +349,11 @@ class FrameProcessor(FrameProcessorAPI):
                     # Skip missed wall-clock slots rather than burst-capturing.
                     if self._next_due <= monotonic():
                         self._next_due = monotonic() + self._interval
+                    if minimized:
+                        self._next_due = max(self._next_due, monotonic() + 0.25)
                     self._cv.notify_all()
+            was_minimized = minimized
+            if capture_status is not None:
+                self._report(capture_status, pipeline.session_id, callback)
             if error is not None:
                 self._report(error, pipeline.session_id, callback)

@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QByteArray, QPoint, QSettings, QTimer, Qt, QSize, Signal, Slot
+from PySide6.QtCore import QByteArray, QPoint, QRect, QSettings, QTimer, Qt, QSize, Signal, Slot
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextBlock, QTextBlockFormat, QTextCursor,
     QTextDocument, QTextOption,
@@ -21,11 +21,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QHBoxLayout,
     QMainWindow,
-    QComboBox,
     QDialog,
-    QDialogButtonBox,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTextBrowser,
     QTextEdit,
@@ -44,7 +43,9 @@ from interface_spec.contracts import (
 
 from .controller import DesktopController
 from .region_selector import RegionSelector
+from .styles import style_vertical_scrollbar
 from .tutorial import TutorialDialog
+from .window_selector import WindowSelectionDialog
 
 
 CHAT_FONT_FAMILY = "Malgun Gothic"
@@ -68,32 +69,56 @@ class ConversationView(QTextBrowser):
         self._bubble_layout_timer.setSingleShot(True)
         self._bubble_layout_timer.timeout.connect(self._layout_user_bubbles)
         self._restoring_scroll = False
+        self._scroll_after_reflow: tuple[bool, int, QTextCursor | None, int] | None = None
+        self._reflow_anchor: tuple[QTextCursor, int] | None = None
+        self.verticalScrollBar().actionTriggered.connect(self._cancel_scroll_after_reflow)
 
     @contextmanager
-    def keep_scroll(self, *, bottom: bool = False, follow_output: bool = False, reflow: bool = False):
+    def keep_scroll(self, *, bottom: bool = False, follow_output: bool = False,
+                    reflow: bool = False, deferred: bool = False):
         if self._restoring_scroll:
             yield
             return
         scrollbar = self.verticalScrollBar()
         value = scrollbar.value()
         bottom = bottom or (follow_output and value >= scrollbar.maximum() - 2)
-        anchor = self.cursorForPosition(QPoint(0, 0)) if reflow and not bottom else None
-        anchor_y = self.cursorRect(anchor).top() if anchor is not None else 0
+        anchor, anchor_y = None, 0
+        if reflow and not bottom:
+            if self._reflow_anchor is None:
+                anchor = self.cursorForPosition(QPoint(0, 0))
+                self._reflow_anchor = (anchor, self.cursorRect(anchor).top())
+            anchor, anchor_y = self._reflow_anchor
+        else:
+            self._reflow_anchor = None
+        position = bottom, value, anchor, anchor_y
         self._restoring_scroll = True
         try:
             yield
         finally:
             try:
-                if bottom:
-                    scrollbar.setValue(scrollbar.maximum())
-                elif anchor is not None:
-                    scrollbar.setValue(scrollbar.value() + self.cursorRect(anchor).top() - anchor_y)
-                else:
-                    scrollbar.setValue(value)
+                self._restore_scroll(*position)
+                if deferred and self._user_bubbles and self._scroll_after_reflow is None:
+                    self._scroll_after_reflow = position
+                    self._bubble_layout_timer.start(0)
             finally:
                 self._restoring_scroll = False
 
+    def _restore_scroll(self, bottom: bool, value: int, anchor: QTextCursor | None, anchor_y: int) -> None:
+        scrollbar = self.verticalScrollBar()
+        if bottom:
+            scrollbar.setValue(scrollbar.maximum())
+        elif anchor is not None:
+            scrollbar.setValue(scrollbar.value() + self.cursorRect(anchor).top() - anchor_y)
+        else:
+            scrollbar.setValue(value)
+
+    @Slot()
+    def _cancel_scroll_after_reflow(self) -> None:
+        self._scroll_after_reflow = None
+        self._reflow_anchor = None
+
     def setHtml(self, text: str) -> None:
+        self._cancel_scroll_after_reflow()
         for _block, label in self._user_bubbles:
             label.hide()
             label.deleteLater()
@@ -116,6 +141,10 @@ class ConversationView(QTextBrowser):
             return
         with self.keep_scroll(follow_output=True, reflow=True):
             self._fit_user_bubbles()
+        position = self._scroll_after_reflow
+        self._scroll_after_reflow = None
+        if position is not None:
+            self._restore_scroll(*position)
         self._position_user_bubbles()
 
     def _fit_user_bubbles(self) -> None:
@@ -164,7 +193,7 @@ class ConversationView(QTextBrowser):
                 label.raise_()
 
     def resizeEvent(self, event) -> None:
-        with self.keep_scroll(follow_output=True, reflow=True):
+        with self.keep_scroll(follow_output=True, reflow=True, deferred=True):
             super().resizeEvent(event)
         self._position_user_bubbles()
 
@@ -278,6 +307,39 @@ class QuestionInput(QTextEdit):
         super().keyPressEvent(event)
 
 
+class LecturePreview(QLabel):
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._frame = QPixmap()
+        self._aspect_ratio: float | None = None
+
+    def set_frame(self, pixmap: QPixmap, aspect_ratio: float | None = None) -> None:
+        self._frame = pixmap
+        self._aspect_ratio = aspect_ratio
+        self.clear()
+        self.update()
+
+    def frame_rect(self) -> QRect:
+        area = self.contentsRect()
+        target = area.size()
+        ratio = self._aspect_ratio
+        if ratio and not target.isEmpty():
+            if target.width() / target.height() > ratio:
+                target.setWidth(round(target.height() * ratio))
+            else:
+                target.setHeight(round(target.width() / ratio))
+        rect = QRect(QPoint(), self._frame.size().scaled(target, Qt.AspectRatioMode.KeepAspectRatio))
+        rect.moveCenter(area.center())
+        return rect
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._frame.isNull():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(self.frame_rect(), self._frame)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: DesktopController) -> None:
         super().__init__()
@@ -293,11 +355,13 @@ class MainWindow(QMainWindow):
         self._answer_status_range: tuple[int, int] | None = None
         self._conversation_markdown = ""
         self._has_started_session = False
+        self._frame_capture_status = ""
         self._busy = False
         self._frame_preview_path: Path | None = None
         self._frame_pixmap = QPixmap()
         self._chat_only = False
         self._regular_size = self.size()
+        self._regular_splitter_sizes = [3, 2]
         self._regular_minimum_size = (900, 600)
         self._capture_window: tuple[int, str] | None = None
         self._capture_aspect_ratio: float | None = None
@@ -315,7 +379,7 @@ class MainWindow(QMainWindow):
             QFrame#panel { background: white; border: none; }
             QFrame#lecturePanel { background: #fafbfc; border: none; }
             QFrame#chatPanel { background: #ffffff; border: none; }
-            QSplitter::handle:horizontal { width: 2px; background: #e2e6eb; }
+            QSplitter::handle:horizontal { background: #e2e6eb; border-left: 3px solid white; border-right: 3px solid white; }
             QSplitter::handle:horizontal:hover { background: #cbd3de; }
             QFrame#toolbar { background: white; border: none; border-bottom: 1px solid #eceef1; }
             QLabel#sectionTitle { font-size: 16px; font-weight: 600; color: #20242b; }
@@ -346,24 +410,17 @@ class MainWindow(QMainWindow):
         self.region_button.clicked.connect(self._choose_region)
         self.region_label = QLabel("선택된 영역 없음")
         self.region_label.setObjectName("muted")
-        self.preview = QLabel("강의 화면 영역을 선택해 주세요")
+        self.region_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.preview = LecturePreview("강의 화면 영역을 선택해 주세요")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setWordWrap(True)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.preview.setMinimumHeight(360)
         self.preview.setObjectName("lecturePreview")
         self.preview.setStyleSheet("font-size:16px;")
         self.conversation = ConversationView()
         self.conversation.setOpenExternalLinks(True)
-        chat_scrollbar = self.conversation.verticalScrollBar()
-        chat_scrollbar.setFixedWidth(6)
-        chat_scrollbar.setStyleSheet(
-            "QScrollBar:vertical { width:6px; background:transparent; margin:0; border:none; }"
-            "QScrollBar::handle:vertical { min-height:24px; background:#cbd5e1; border-radius:3px; border:none; }"
-            "QScrollBar::handle:vertical:hover { background:#94a3b8; }"
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:none; background:transparent; }"
-            "QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical { width:0; height:0; border:none; background:transparent; }"
-            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }"
-        )
+        style_vertical_scrollbar(self.conversation.verticalScrollBar())
         self.conversation.setHtml(self._render_conversation(""))
 
         left_panel = QFrame()
@@ -423,7 +480,10 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setHandleWidth(2)
+        splitter.setHandleWidth(8)
+        splitter.setChildrenCollapsible(False)
+        splitter.setOpaqueResize(True)
+        splitter.setSizes(self._regular_splitter_sizes)
 
         self.state_label = QLabel(SessionState.IDLE.value.upper())
         self.state_label.setObjectName("sessionState")
@@ -514,6 +574,7 @@ class MainWindow(QMainWindow):
         controller.operation_completed.connect(self._on_operation_completed)
         controller.error_raised.connect(self._show_error)
         controller.runtime_notice.connect(self._show_runtime_notice)
+        controller.frame_capture_status_changed.connect(self._show_frame_capture_status)
         controller.answer_event_received.connect(self._handle_answer_event)
 
         self._display_timer = QTimer(self)
@@ -570,7 +631,7 @@ class MainWindow(QMainWindow):
         self.controller.set_capture_region(region)
         self._frame_preview_path = None
         self._frame_pixmap = QPixmap()
-        self.preview.setPixmap(self._frame_pixmap)
+        self.preview.set_frame(self._frame_pixmap)
         self.region_label.setText(
             f"{region.left}, {region.top}  ·  {region.width} × {region.height}px"
         )
@@ -940,18 +1001,21 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _toggle_chat_only(self) -> None:
-        with self.conversation.keep_scroll(follow_output=True, reflow=True):
+        with self.conversation.keep_scroll(follow_output=True, reflow=True, deferred=True):
             self._chat_only = not self._chat_only
             if self._chat_only:
                 self._regular_size = self.size()
+                self._regular_splitter_sizes = self.splitter.sizes()
                 self._regular_minimum_size = (self.minimumWidth(), self.minimumHeight())
+                self.left_panel.hide()
                 self.setMinimumSize(620, 480)
                 self.resize(650, min(700, self.height()))
             else:
                 self.setMinimumSize(*self._regular_minimum_size)
                 self.resize(self._regular_size)
-            self.left_panel.setVisible(not self._chat_only)
-            self.splitter.setSizes([0, 1] if self._chat_only else [3, 2])
+                self.left_panel.show()
+                self.splitter.setSizes(self._regular_splitter_sizes)
+            self.centralWidget().layout().activate()
         self._set_icon_button(self.mode_button, "panel-left-close")
         self.mode_button.setToolTip("좌우 화면으로 복원" if self._chat_only else "채팅 전용 창으로 전환")
 
@@ -976,24 +1040,17 @@ class MainWindow(QMainWindow):
         if not windows:
             QMessageBox.warning(self, "창을 찾을 수 없음", "캡처할 수 있는 프로그램 창이 없습니다.")
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("프로그램 창 선택")
-        layout = QVBoxLayout(dialog)
-        window_list = QComboBox()
-        for hwnd, title in windows:
-            window_list.addItem(title, hwnd)
-        layout.addWidget(window_list)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+        dialog = WindowSelectionDialog(windows, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
             return
+        selection = dialog.selected_window()
+        dialog.deleteLater()
         backend = getattr(self.controller, "window_capture_backend", None)
         if backend is None:
             QMessageBox.critical(self, "창 캡처 오류", "Windows 창 캡처 기능을 사용할 수 없습니다.")
             return
-        self._capture_window = (int(window_list.currentData()), window_list.currentText())
+        self._capture_window = selection
         backend.select(self._capture_window[0])
         self._region_selected(CaptureRegion(0, 0, max(1, self.preview.width()), max(1, self.preview.height())))
         # A live HWND can change dimensions; fit its own source ratio each frame.
@@ -1049,9 +1106,26 @@ class MainWindow(QMainWindow):
         self.send_button.style().unpolish(self.send_button)
         self.send_button.style().polish(self.send_button)
 
+    @Slot(str)
+    def _show_frame_capture_status(self, status: str) -> None:
+        self._frame_capture_status = status
+        if self.controller.state == SessionState.RUNNING:
+            self.collection_label.setText(self._running_capture_text())
+
+    def _running_capture_text(self) -> str:
+        if self._frame_capture_status == "CAPTURE_WAITING":
+            return "선택한 창이 최소화되어 화면 수집을 일시 대기 중입니다."
+        if self._frame_capture_status == "CAPTURE_FAILED":
+            return "화면 수집 중단 · 대상 창을 다시 선택하려면 녹화를 중지하세요."
+        if not getattr(self.controller, "audio_enabled", True):
+            return "화면 수집 중 · 오디오 꺼짐"
+        return "화면·시스템 오디오 수집 중"
+
     @Slot(object)
     def _set_state(self, state: SessionState) -> None:
         self.state_label.setText(state.value.upper())
+        if state == SessionState.IDLE:
+            self._frame_capture_status = ""
         if state in (SessionState.STOPPING, SessionState.IDLE, SessionState.ERROR):
             if self._draft_id is not None:
                 self.controller.discard_question_draft(self._draft_id)
@@ -1068,11 +1142,7 @@ class MainWindow(QMainWindow):
                 self._set_question_busy(False)
         labels = {
             SessionState.IDLE: "준비됨 — 영역을 선택해 시작하세요",
-            SessionState.RUNNING: (
-                "화면 수집 중 · 오디오 꺼짐"
-                if not getattr(self.controller, "audio_enabled", True)
-                else "화면·시스템 오디오 수집 중"
-            ),
+            SessionState.RUNNING: self._running_capture_text(),
             SessionState.PAUSING: "수집 일시정지 중…",
             SessionState.PAUSED: "수집 일시정지됨",
             SessionState.STOPPING: "남은 작업 정리 중…",
@@ -1103,7 +1173,7 @@ class MainWindow(QMainWindow):
         self._frame_preview_path = None
         self._frame_pixmap = QPixmap()
         self._capture_aspect_ratio = None
-        self.preview.setPixmap(self._frame_pixmap)
+        self.preview.set_frame(self._frame_pixmap)
         self.preview.setText("강의 화면 영역을 선택해 주세요")
         self.region_label.setText("선택된 영역 없음")
         self._stream_render_timer.stop()
@@ -1169,22 +1239,7 @@ class MainWindow(QMainWindow):
                 return
             self._frame_preview_path = latest
             self._frame_pixmap = pixmap
-        if not self._frame_pixmap.isNull():
-            self.preview.setText("")
-            target_size = self.preview.contentsRect().size()
-            ratio = self._capture_aspect_ratio
-            if ratio and target_size.width() > 0 and target_size.height() > 0:
-                if target_size.width() / target_size.height() > ratio:
-                    target_size.setWidth(round(target_size.height() * ratio))
-                else:
-                    target_size.setHeight(round(target_size.width() / ratio))
-            self.preview.setPixmap(
-                self._frame_pixmap.scaled(
-                    target_size,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+            self.preview.set_frame(pixmap, self._capture_aspect_ratio)
 
     @Slot()
     def _refresh_elapsed(self) -> None:

@@ -8,13 +8,14 @@ from threading import Event
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
 from core import SessionManager
 from frame_processing import FrameProcessor, FrameProcessingError
+from frame_processing.capture import WindowMinimizedError, _check_window_available
 from frame_processing.classification import UnrecoverableClassificationError
 from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 from interface_spec.contracts import (
@@ -101,6 +102,78 @@ class LifecycleTests(unittest.TestCase):
         for name in ["set_region", "start", "pause", "prepare_resume", "resume", "stop", "capture_now"]:
             self.assertEqual(list(signature(getattr(FrameProcessor, name)).parameters),
                              list(signature(getattr(FrameProcessorAPI, name)).parameters))
+
+    def test_minimized_window_is_distinct_from_closed_window(self):
+        user32 = Mock()
+        user32.IsWindow.return_value = True
+        user32.IsIconic.return_value = True
+        with self.assertRaises(WindowMinimizedError):
+            _check_window_available(user32, 123)
+        user32.IsWindow.return_value = False
+        with self.assertRaises(RuntimeError) as caught:
+            _check_window_available(user32, 123)
+        self.assertNotIsInstance(caught.exception, WindowMinimizedError)
+        user32.IsIconic.assert_called_once_with(123)
+
+    def test_periodic_capture_recovers_repeatedly_and_respects_manual_pause_and_stop(self):
+        minimized = Event()
+        capture = self.backend.grab
+
+        def grab(region):
+            if minimized.is_set():
+                raise WindowMinimizedError("minimized")
+            return capture(region)
+
+        with patch.object(self.backend, "grab", side_effect=grab) as attempts:
+            self.start()
+            first = self.session.output_queue.get(timeout=2)
+            for _ in range(2):
+                minimized.set()
+                waiting = self.errors.get(timeout=2)
+                self.assertEqual(waiting.code, "CAPTURE_WAITING")
+                self.assertTrue(waiting.recoverable)
+                self.assertIsNone(self.processor.capture_now(FrameSource.QUESTION_SUBMIT))
+                before = attempts.call_count
+                time.sleep(.6)
+                self.assertLessEqual(attempts.call_count - before, 3)
+                self.assertTrue(self.errors.empty())
+                minimized.clear()
+                self.assertEqual(self.errors.get(timeout=2).code, "CAPTURE_RESUMED")
+                restored = self.processor.capture_now(FrameSource.QUESTION_SUBMIT)
+                self.assertEqual(restored.session_id, first.session_id)
+                self.assertGreater(restored.timestamp_ms, first.timestamp_ms)
+
+            minimized.set()
+            self.assertEqual(self.errors.get(timeout=2).code, "CAPTURE_WAITING")
+            self.processor.pause()
+            minimized.clear()
+            before = attempts.call_count
+            time.sleep(.28)
+            self.assertEqual(attempts.call_count, before)
+            self.processor.prepare_resume()
+            self.processor.resume()
+            self.assertEqual(self.errors.get(timeout=2).code, "CAPTURE_RESUMED")
+
+            minimized.set()
+            self.assertEqual(self.errors.get(timeout=2).code, "CAPTURE_WAITING")
+            self.processor.stop()
+            before = attempts.call_count
+            minimized.clear()
+            time.sleep(.28)
+            self.assertEqual(attempts.call_count, before)
+
+    def test_window_closed_while_waiting_is_a_fatal_capture_error(self):
+        with patch.object(self.backend, "grab", side_effect=(
+            WindowMinimizedError("minimized"), RuntimeError("closed"),
+        )) as attempts:
+            self.start()
+            self.assertEqual(self.errors.get(timeout=2).code, "CAPTURE_WAITING")
+            error = self.errors.get(timeout=2)
+            self.assertEqual(error.code, "CAPTURE_FAILED")
+            self.assertFalse(error.recoverable)
+            with self.assertRaisesRegex(RuntimeError, "running frame session"):
+                self.processor.capture_now(FrameSource.QUESTION_START)
+            self.assertEqual(attempts.call_count, 2)
 
     def test_service_loads_and_warms_plus_l_once_before_capture(self):
         def check_warmup(width, height):

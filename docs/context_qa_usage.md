@@ -94,7 +94,7 @@ bridge.module_error.connect(window.on_module_error)
 qa.ask_async(request)    # QuestionRequest, 즉시 반환
 ```
 
-- `QuestionRequest`에는 `capture_now(QUESTION_START)`·`capture_now(QUESTION_SUBMIT)`로 받은 `FrameRecord` 2개를 넣습니다 (명세 6장).
+- `QuestionRequest`에는 질문 시작·제출 시점의 `capture_now()` 결과를 넣습니다. 대상 창이 최소화된 시점에는 `None`을 전달하며, 제출 스냅샷이 없으면 이전 화면과 전사를 참고하되 현재 화면은 확인할 수 없다고 모델에 알립니다 (명세 6장).
 - `question_id`는 세션 안에서 고유해야 합니다. 같은 ID로 다시 보내면 DB에 중복 저장되지 않습니다.
 - 동시에 처리하는 질문은 1개입니다. 진행 중에 다시 보내면 새 질문은 `AnswerFailed(code="busy")`로 거절됩니다. UI가 `GENERATING` 동안 제출을 막으면 발생하지 않습니다.
 

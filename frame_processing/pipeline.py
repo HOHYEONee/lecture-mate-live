@@ -14,7 +14,7 @@ from interface_spec.contracts import (
     CaptureRegion, FrameDecision, FrameRecord, FrameSource, FrameType, SessionClockView,
 )
 
-from .capture import CaptureBackend, normalize_bgr
+from .capture import CaptureBackend, WindowMinimizedError, normalize_bgr
 from .classification import FrameClassifier, UnrecoverableClassificationError
 from .comparison import SSIMComparator, decide_periodic
 
@@ -84,6 +84,8 @@ class FramePipeline:
                         and pixels.shape[:2] != (self.region.height, self.region.width)):
                     raise ValueError("backend image size differs from CaptureRegion")
                 return Observation(pixels, timestamp, self._seq)
+            except WindowMinimizedError:
+                raise
             except Exception as exc:
                 raise FrameProcessingError("CAPTURE_FAILED", str(exc), timestamp) from exc
 

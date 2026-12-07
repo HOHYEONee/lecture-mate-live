@@ -303,8 +303,10 @@ class ContextStore:
     def add_question(self, request: QuestionRequest, question_type: str | None = None) -> bool:
         self._check_session(request.session_id)
         with self._lock, self._conn:
-            self._insert_frame(request.input_frame)
-            self._insert_frame(request.submit_frame)
+            for frame in (request.input_frame, request.submit_frame):
+                if frame is not None:
+                    self._insert_frame(frame)
+            # -1 denotes a missing snapshot and keeps older NOT NULL schemas usable.
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO questions (session_id, question_id, text, input_started_ms, "
                 "submitted_ms, input_capture_seq, submit_capture_seq, question_type) "
@@ -315,8 +317,8 @@ class ContextStore:
                     request.text,
                     request.input_started_ms,
                     request.submitted_ms,
-                    request.input_frame.capture_seq,
-                    request.submit_frame.capture_seq,
+                    request.input_frame.capture_seq if request.input_frame is not None else -1,
+                    request.submit_frame.capture_seq if request.submit_frame is not None else -1,
                     question_type,
                 ),
             )

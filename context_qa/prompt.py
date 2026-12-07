@@ -90,6 +90,13 @@ def build_prompt(
     for frame in selection.recent_frames:
         add_image("최근 대표 화면", frame.frame_id, frame.image_path, frame.first_timestamp_ms, f", {frame.frame_type.value}")
 
+    if request.submit_frame is None:
+        parts.append(TextPart(
+            "## 현재 화면 확인 불가\n"
+            "질문 제출 시 대상 창이 최소화되어 현재 화면을 캡처하지 못했습니다. "
+            "첨부된 화면은 모두 이전 화면입니다. 이전 화면을 현재 화면으로 설명하지 말고, "
+            "수집된 전사와 이전 화면·대화를 바탕으로 답변하세요."
+        ))
     for snapshot in selection.snapshots:
         label = "질문 시작 화면" if snapshot.source == FrameSource.QUESTION_START else "제출 화면"
         add_image(label, snapshot.frame_id, snapshot.image_path, snapshot.timestamp_ms)

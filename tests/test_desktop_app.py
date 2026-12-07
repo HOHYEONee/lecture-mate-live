@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from inspect import signature
 from pathlib import Path
+from queue import Empty, Queue
 from threading import Event, Timer
 from unittest.mock import Mock, patch
 import os
@@ -14,10 +15,14 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QSettings, QTimer, Qt
-from PySide6.QtGui import QContextMenuEvent, QTextCursor
+from PySide6.QtGui import QContextMenuEvent, QPixmap, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from audio_processing import AudioProcessor
+from audio_processing.chunks import AudioBlock, SpeechSpan
+from context_qa import ContextQAService, FakeLLM, FakeRAG
+from context_qa.llm import TextPart
 from core import SessionManager
 from desktop_app.adapters import (
     MockAudioProcessor,
@@ -32,6 +37,11 @@ from desktop_app.main import PrivateLogFormatter, load_project_environment
 from desktop_app.main_window import ConversationView, MainWindow
 from desktop_app.region_selector import RegionSelector
 from desktop_app.tutorial import TutorialDialog
+from desktop_app.window_selector import WindowSelectionDialog
+from frame_processing import FrameProcessor
+from frame_processing.capture import WindowMinimizedError
+from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
+from frame_processing.synthetic import SyntheticCapture
 from interface_spec.contracts import (
     AnswerCancelled,
     AnswerDelta,
@@ -79,6 +89,91 @@ class DesktopControllerTests(unittest.TestCase):
             loop.exec()
         poll.stop()
         self.assertIsNone(controller._pending_operation)
+
+    def test_minimized_window_keeps_audio_and_qa_running_in_the_same_session(self) -> None:
+        minimized = Event()
+
+        class WindowCapture(SyntheticCapture):
+            def grab(self, region):
+                if minimized.is_set():
+                    raise WindowMinimizedError("minimized")
+                return super().grab(region)
+
+        blocks = Queue()
+
+        def read_audio():
+            try:
+                return blocks.get(timeout=.01)
+            except Empty:
+                return None
+
+        source = Mock()
+        source.read.side_effect = read_audio
+        source.has_pending.side_effect = lambda: not blocks.empty()
+        transcriber = Mock()
+        transcriber.transcribe.return_value = (SpeechSpan(0.0, .04, "minimized lecture audio"),)
+        audio = AudioProcessor(source=source, transcriber=transcriber, period_seconds=.05,
+                               overlap_seconds=0, boundary_holdback_ms=0)
+        frame = FrameProcessor(backend=WindowCapture(), classifier_factory=LayoutHeuristicClassifier,
+                               interval_s=.04)
+        llm = FakeLLM(text="Transcript-based answer.")
+        rag = FakeRAG()
+        context = ContextQAService(llm=llm, rag=rag, poll_timeout_s=.02)
+        controller, *_ = self.make_controller(frame=frame, audio=audio, context=context)
+        controller.audio_enabled = True
+        window = MainWindow(controller)
+        window.show()
+        self.addCleanup(window.close)
+        self.addCleanup(controller.shutdown)
+        statuses = []
+        controller.frame_capture_status_changed.connect(statuses.append)
+
+        def wait_for(predicate):
+            for _ in range(150):
+                if predicate():
+                    return
+                QTest.qWait(20)
+            self.assertTrue(predicate(), "timed out waiting for capture or Q&A")
+
+        controller.start_session(CaptureRegion(0, 0, 160, 120), "default")
+        self.wait_operation(controller, "start")
+        session = controller.session
+        wait_for(lambda: context.store.count("frames") > 0)
+        minimized.set()
+        wait_for(lambda: statuses == ["CAPTURE_WAITING"])
+        self.assertEqual(window.collection_label.text(), "선택한 창이 최소화되어 화면 수집을 일시 대기 중입니다.")
+        elapsed = session.clock.now_ms()
+        blocks.put(AudioBlock([0.1] * 800, elapsed))
+        wait_for(lambda: bool(context.store.transcripts_between(None, session.clock.now_ms())))
+        self.assertTrue(transcriber.transcribe.called)
+        source.stop.assert_not_called()
+
+        def ask(text):
+            window.question_input.setPlainText(text)
+            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+            wait_for(lambda: window._awaiting_question_id is None)
+            return "\n".join(part.text for part in llm.requests[-1].parts if isinstance(part, TextPart))
+
+        prompt = ask("What is on the screen now?")
+        self.assertIn("현재 화면 확인 불가", prompt)
+        self.assertIn("minimized lecture audio", prompt)
+        self.assertFalse(context.last_selection.snapshots)
+        self.assertEqual(controller.state, SessionState.RUNNING)
+        self.assertGreater(session.clock.now_ms(), elapsed)
+
+        minimized.clear()
+        wait_for(lambda: statuses == ["CAPTURE_WAITING", "CAPTURE_RESUMED"])
+        self.assertEqual(window.collection_label.text(), "화면·시스템 오디오 수집 중")
+        self.assertNotIn("현재 화면 확인 불가", ask("What is shown after restoring?"))
+        self.assertEqual(len(context.last_selection.snapshots), 2)
+        self.assertIs(controller.session, session)
+        self.assertIs(context.rag, rag)
+        self.assertEqual(rag.calls.count("start"), 1)
+        self.assertNotIn("새로운 캡처 세션", window.conversation.toPlainText())
+        self.assertNotIn("CAPTURE_FAILED", window.conversation.toPlainText())
+        self.assertFalse(audio.errors)
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
 
     def test_mock_adapters_match_protocol_method_names_and_parameter_order(self) -> None:
         frame, audio, context = protocol_adapters()
@@ -383,6 +478,51 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertIn("Explain this slide", window.conversation.toPlainText())
         self.assertIn("AI answers are unavailable", window.conversation.toPlainText())
         self.assertEqual(window.elapsed_label.text(), "00:00:00")
+
+    def test_window_picker_preserves_handles_and_cancel_keeps_active_target(self) -> None:
+        controller, *_ = self.make_controller()
+        controller.window_capture_backend = Mock()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        self.addCleanup(controller.shutdown)
+        window.show()
+        candidates = [(101, "Lecture"), (202, "Lecture"), (303, "Long title " * 30)]
+
+        def select_second_window():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, WindowSelectionDialog):
+                QTest.keyClick(dialog.window_list, Qt.Key.Key_Down)
+                QTest.keyClick(dialog.window_list, Qt.Key.Key_Return)
+                if dialog.isVisible():
+                    dialog.reject()
+
+        with patch("frame_processing.capture.WindowsWindowCapture.list_windows", return_value=candidates) as list_windows:
+            QTimer.singleShot(0, select_second_window)
+            QTest.mouseClick(window.window_button, Qt.MouseButton.LeftButton)
+            controller.window_capture_backend.select.assert_called_once_with(202)
+            self.assertEqual(window._capture_window, (202, "Lecture"))
+            self.assertEqual(window.region_label.text(), "창: Lecture")
+
+            QTest.mouseClick(window.start_button, Qt.MouseButton.LeftButton)
+            self.wait_operation(controller, "start")
+            original_session = controller.session
+            window._choose_window()
+            self.assertEqual(list_windows.call_count, 1)
+            controller.pause_session()
+            self.wait_operation(controller, "pause")
+
+            def cancel_picker():
+                dialog = self.app.activeModalWidget()
+                if isinstance(dialog, WindowSelectionDialog):
+                    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+            QTimer.singleShot(0, cancel_picker)
+            QTest.mouseClick(window.window_button, Qt.MouseButton.LeftButton)
+            controller.window_capture_backend.select.assert_called_once_with(202)
+            self.assertEqual(window._capture_window, (202, "Lecture"))
+            self.assertIs(controller.session, original_session)
+            controller.stop_session()
+            self.wait_operation(controller, "stop")
 
     def test_region_selector_maps_logical_points_to_native_monitor_pixels(self) -> None:
         logical_geometry = QRect(0, 0, 1920, 1080)
@@ -822,6 +962,45 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertTrue(bubble.editor.viewport().rect().contains(bubble.editor.cursorRect(end).center()))
         controller.stop_session()
         self.wait_operation(controller, "stop")
+
+    def test_splitter_drags_with_a_preview_and_restores_the_previous_ratio(self) -> None:
+        controller, *_ = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        window.show()
+        QTest.qWait(30)
+        splitter = window.splitter
+        splitter.setSizes([560, 500])
+        window._frame_pixmap = QPixmap(1800, 1000)
+        window._frame_pixmap.fill(Qt.GlobalColor.gray)
+        window.preview.set_frame(window._frame_pixmap)
+        window.region_label.setText("A long window title " * 30)
+        QTest.qWait(20)
+        initial_width = splitter.sizes()[0]
+        handle = splitter.handle(1)
+        center = handle.rect().center()
+        origin = handle.mapToGlobal(center)
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=center)
+        QTest.mouseMove(handle, handle.mapFromGlobal(origin - QPoint(100, 0)), delay=10)
+        first_width = splitter.sizes()[0]
+        QTest.mouseMove(handle, handle.mapFromGlobal(origin - QPoint(200, 0)), delay=10)
+        second_width = splitter.sizes()[0]
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+        self.assertLess(first_width, initial_width - 50)
+        self.assertLess(second_width, first_width - 50)
+        self.assertTrue(window.preview.contentsRect().contains(window.preview.frame_rect()))
+
+        for show in (window.showNormal, window.showFullScreen):
+            show()
+            QTest.qWait(30)
+            sizes = splitter.sizes()
+            expected_ratio = sizes[0] / sum(sizes)
+            window._toggle_chat_only()
+            self.assertFalse(window.left_panel.isVisible())
+            window._toggle_chat_only()
+            QTest.qWait(30)
+            restored = splitter.sizes()
+            self.assertAlmostEqual(restored[0] / sum(restored), expected_ratio, delta=.01)
 
     def test_chat_scroll_tracks_new_activity_only_when_appropriate(self) -> None:
         controller, _, _, context = self.make_controller()

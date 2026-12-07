@@ -90,8 +90,8 @@ erDiagram
 | `text` | TEXT | 아니오 |  | 질문 본문 |
 | `input_started_ms` | INTEGER | 아니오 |  | 입력 시작 시각 |
 | `submitted_ms` | INTEGER | 아니오 |  | 제출 시각. 이 시각 이후 자료는 답변에 쓰지 않음 |
-| `input_capture_seq` | INTEGER | 아니오 |  | 질문 시작 스냅샷의 `frame_history.capture_seq` |
-| `submit_capture_seq` | INTEGER | 아니오 |  | 제출 스냅샷의 `frame_history.capture_seq` |
+| `input_capture_seq` | INTEGER | 아니오 |  | 질문 시작 스냅샷의 `frame_history.capture_seq`. 스냅샷이 없으면 `-1`. |
+| `submit_capture_seq` | INTEGER | 아니오 |  | 제출 스냅샷의 `frame_history.capture_seq`. 스냅샷이 없으면 `-1`. |
 | `question_type` | TEXT | 예 |  | `current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `general` (자동 추가 열) |
 
 ### `answers`
