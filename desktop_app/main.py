@@ -33,6 +33,12 @@ def main() -> int:
     started = perf_counter()
     root = Path(__file__).resolve().parents[1]
     load_project_environment(root)
+    if "--service" in sys.argv[1:]:
+        os.environ.update(
+            CLUE_EVALUATION_MODE="full", CLUE_FRAME_CLASSIFIER="auto",
+            CLUE_ASR_DEVICE="auto", CLUE_ASR_MODEL="large-v3-turbo",
+            CLUE_ENABLE_AUDIO="1", CLUE_FAKE_LLM="0",
+        )
     cache = root / ".cache"
     os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(cache / "paddlex"))
     os.environ.setdefault("HF_HOME", str(cache / "huggingface"))

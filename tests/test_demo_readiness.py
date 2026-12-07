@@ -7,8 +7,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from dotenv import dotenv_values
+
 from context_qa.llm import LLMError, LLMRequest, OpenAIClient
 from desktop_app.controller import production_controller
+from desktop_app.settings import save_openai_api_key
 from scripts import prepare_demo_models
 
 
@@ -31,6 +34,45 @@ class DemoReadinessTests(unittest.TestCase):
             self.assertEqual(provider(), "initial-test-value")
             os.environ["OPENAI_API_KEY"] = "rotated-test-value"
             self.assertEqual(provider(), "rotated-test-value")
+
+    def test_api_key_settings_preserve_other_values_and_update_a_running_client(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+            env_file = Path(folder) / ".env"
+            env_file.write_text("# local settings\nCLUE_MODEL=example\n", encoding="utf-8")
+            save_openai_api_key("first-value", env_file)
+            with patch("openai.OpenAI") as factory:
+                OpenAIClient()
+            provider = factory.call_args.kwargs["api_key"]
+            save_openai_api_key("rotated-value", env_file)
+            self.assertEqual(provider(), "rotated-value")
+            self.assertEqual(dict(dotenv_values(env_file)), {
+                "CLUE_MODEL": "example", "OPENAI_API_KEY": "rotated-value",
+            })
+            self.assertIn("# local settings", env_file.read_text(encoding="utf-8"))
+
+    def test_rotated_key_reaches_the_next_sdk_http_request(self):
+        import httpx2
+        from openai import OpenAI
+
+        headers = []
+        def reject(request):
+            headers.append(request.headers.get("authorization"))
+            return httpx2.Response(401, json={"error": {"message": "invalid key"}})
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+            env_file = Path(folder) / ".env"
+            save_openai_api_key("initial-fixture", env_file)
+            with OpenAI(
+                api_key=lambda: os.environ["OPENAI_API_KEY"],
+                http_client=httpx2.Client(transport=httpx2.MockTransport(reject)),
+                max_retries=0,
+            ) as sdk:
+                client = OpenAIClient(client=sdk)
+                for key in ("initial-fixture", "rotated-fixture"):
+                    save_openai_api_key(key, env_file)
+                    with self.assertRaisesRegex(LLMError, "OpenAI 인증"):
+                        client.stream(LLMRequest("", ()))
+        self.assertEqual(headers, ["Bearer initial-fixture", "Bearer rotated-fixture"])
 
     def test_api_authentication_failure_hides_credential(self):
         class Rejected(Exception):

@@ -21,7 +21,7 @@ def prepare_models(*, gpu: bool) -> None:
     os.environ.setdefault("HF_HOME", str(MODEL_ROOT.parent / ".cache" / "huggingface"))
     from huggingface_hub import snapshot_download
 
-    names = (CPU_WHISPER, GPU_WHISPER) if gpu else (CPU_WHISPER,)
+    names = (GPU_WHISPER,) if gpu else (CPU_WHISPER,)
     for name in names:
         try:
             local_whisper_model(name)

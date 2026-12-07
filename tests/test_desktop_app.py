@@ -31,7 +31,7 @@ from desktop_app.adapters import (
     enqueue_event,
     protocol_adapters,
 )
-from desktop_app.controller import DesktopController
+from desktop_app.controller import DesktopController, _ModeModules
 from desktop_app.controller import default_controller
 from desktop_app.main import PrivateLogFormatter, load_project_environment
 from desktop_app.main_window import ConversationView, MainWindow
@@ -110,7 +110,7 @@ class DesktopControllerTests(unittest.TestCase):
         source = Mock()
         source.read.side_effect = read_audio
         source.has_pending.side_effect = lambda: not blocks.empty()
-        transcriber = Mock()
+        transcriber = Mock(model_name="test-whisper", actual_device="cpu", actual_compute_type="int8", language="ko", device_index=0)
         transcriber.transcribe.return_value = (SpeechSpan(0.0, .04, "minimized lecture audio"),)
         audio = AudioProcessor(source=source, transcriber=transcriber, period_seconds=.05,
                                overlap_seconds=0, boundary_holdback_ms=0)
@@ -219,11 +219,8 @@ class DesktopControllerTests(unittest.TestCase):
         cpu = Mock()
         options = Mock(return_value=iter(((gpu, "GPU"), (cpu, "CPU"))))
         controller._automatic_audio_options = options
-        controller._model_preparers = (controller._prepare_automatic_audio,)
-        controller._preopen_audio = controller._reopen_automatic_audio
-        controller._close_preopened_audio = controller._close_automatic_audio
-
-        controller._prepare_models()
+        controller._prepare_automatic_audio()
+        controller._preopen_audio()
         region = CaptureRegion(0, 0, 640, 480)
         for _ in range(2):
             controller.start_session(region, "default")
@@ -334,7 +331,12 @@ class DesktopControllerTests(unittest.TestCase):
         controller, frame, _, _ = self.make_controller()
         ready = Event()
         controller._model_status = "pending"
-        controller._model_preparers = (lambda: ready.wait(3),)
+        frame.capture_settings = {"store_every_frame": True}
+        frame.prepare_model = Mock()
+        frame.release_model = Mock()
+        controller._mode_modules = _ModeModules(
+            frame, controller.context_qa, (("test", lambda: ready.wait(3)),),
+        )
         first = CaptureRegion(0, 0, 10, 10)
         latest = CaptureRegion(0, 0, 20, 20)
         controller.request_start(first, "default")
@@ -365,7 +367,12 @@ class DesktopControllerTests(unittest.TestCase):
             release.wait(3)
 
         controller._model_status = "pending"
-        controller._model_preparers = (prepare,)
+        frame.capture_settings = {"store_every_frame": True}
+        frame.prepare_model = Mock()
+        frame.release_model = Mock()
+        controller._mode_modules = _ModeModules(
+            frame, controller.context_qa, (("test", prepare),),
+        )
         controller.request_start(CaptureRegion(0, 0, 10, 10), "default")
         self.assertTrue(entered.wait(3))
         timer = Timer(0.05, release.set)
@@ -733,6 +740,29 @@ class DesktopControllerTests(unittest.TestCase):
                     self.assertEqual(run_guide.call_count, count)
                 extra_prompt.assert_not_called()
 
+    def test_gui_api_key_entry_is_masked_and_preserves_other_settings(self) -> None:
+        from PySide6.QtWidgets import QLineEdit
+
+        controller = default_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        self.addCleanup(controller.shutdown)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+            path = Path(folder) / ".env"
+            path.write_text("CLUE_MODEL=example\n", encoding="utf-8")
+            with (
+                patch("desktop_app.settings.PROJECT_ENV_FILE", path),
+                patch("desktop_app.main_window.QInputDialog.getText",
+                      side_effect=[("first-test-key", True), ("second-test-key", True)]) as dialog,
+            ):
+                window.settings_button.click()
+                window.settings_button.click()
+            self.assertEqual(dialog.call_count, 2)
+            self.assertTrue(all(call.args[-1] == QLineEdit.EchoMode.Password for call in dialog.call_args_list))
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "second-test-key")
+            self.assertIn("CLUE_MODEL=example", path.read_text(encoding="utf-8"))
+            self.assertNotIn("second-test-key", window.conversation.toPlainText())
+
     def test_missing_key_keeps_capture_running_without_opening_key_dialog(self) -> None:
         controller, _, _, context = self.make_controller()
         controller.uses_real_qa = True
@@ -743,7 +773,7 @@ class DesktopControllerTests(unittest.TestCase):
             self.wait_operation(controller, "start")
             window.question_input.setPlainText("What is shown?")
             QTest.keyClick(window.question_input, Qt.Key.Key_Return)
-            self.assertIn("OPENAI_API_KEY", window.conversation.toPlainText())
+            self.assertIn("API 키 설정", window.conversation.toPlainText())
             self.assertEqual(window.question_input.toPlainText(), "What is shown?")
             self.assertEqual(controller.state, SessionState.RUNNING)
             self.assertEqual(context.requests, [])

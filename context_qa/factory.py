@@ -4,6 +4,7 @@ import importlib.util
 
 from .fakes import FakeEmbedder, FakeRAG
 from .llm import FakeLLM
+from .recent_window import MODE
 from .service import ContextQAService
 
 RAG_MODES = ("hybrid", "fake", "none")
@@ -15,6 +16,8 @@ def create_context_qa(
 ) -> ContextQAService:
     if rag not in RAG_MODES:
         raise ValueError(f"rag must be one of {RAG_MODES}, got {rag!r}")
+    if service_options.get("strategy") == MODE:
+        rag = "none"
     notes: list[str] = []
     index = None
     if rag == "hybrid":

@@ -13,6 +13,14 @@ if ($PaddleWheel) {
 }
 Push-Location -LiteralPath $clueRoot
 try {
+    $clueGpu = [bool]$PaddleWheel
+    if (-not $CpuOnly -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+        $clueNvidiaList = & nvidia-smi --list-gpus 2>$null
+        $clueGpu = $clueGpu -or ($LASTEXITCODE -eq 0 -and $clueNvidiaList -match '^GPU ')
+    }
+    if (-not $CpuOnly -and -not $clueGpu) {
+        throw 'CLUE 서비스에는 CUDA 12.9 호환 NVIDIA GPU와 드라이버가 필요합니다. 드라이버 설치 후 다시 실행하세요.'
+    }
     $cluePython = Join-Path $clueRoot '.venv312\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $cluePython -PathType Leaf)) {
         if ($PythonExecutable) {
@@ -33,11 +41,6 @@ try {
     Invoke-CluePython -m pip install 'torch==2.14.1+cpu' --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
     Invoke-CluePython -m pip install -r requirements-integration-cpu-win-py312.txt
 
-    $clueGpu = [bool]$PaddleWheel
-    if (-not $CpuOnly -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-        $clueNvidiaList = & nvidia-smi --list-gpus 2>$null
-        $clueGpu = $clueGpu -or ($LASTEXITCODE -eq 0 -and $clueNvidiaList -match '^GPU ')
-    }
     if ($clueGpu) {
         try {
             $cluePaddle = $PaddleWheel
@@ -59,8 +62,7 @@ try {
             Invoke-CluePython -m pip install -r requirements-integration-win-py312.txt
             Invoke-CluePython -c "from importlib.metadata import requires; assert 'nvidia-cudnn-cu12==9.9.0.52' in requires('paddlepaddle-gpu'), 'Paddle cu129 wheel required'"
         } catch {
-            $clueGpu = $false
-            Write-Warning "GPU 패키지를 준비하지 못했습니다. CPU 설치로 계속합니다. $_"
+            throw "GPU 패키지를 준비하지 못했습니다. NVIDIA 드라이버와 설치 로그를 확인하세요. $_"
         }
     }
     Invoke-CluePython -m pip check

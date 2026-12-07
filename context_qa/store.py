@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS frames (
     group_id TEXT,
     first_capture_seq INTEGER NOT NULL,
     first_timestamp_ms INTEGER NOT NULL,
+    first_timestamp_ns INTEGER,
     PRIMARY KEY (session_id, frame_id)
 );
 CREATE TABLE IF NOT EXISTS frame_history (
@@ -47,12 +48,14 @@ CREATE TABLE IF NOT EXISTS frame_history (
     PRIMARY KEY (session_id, capture_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_frame_history_time ON frame_history (session_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_frames_source_time ON frames (session_id, source, first_timestamp_ms);
 CREATE TABLE IF NOT EXISTS transcripts (
     session_id TEXT NOT NULL,
     segment_id TEXT NOT NULL,
     start_ms INTEGER NOT NULL,
     end_ms INTEGER NOT NULL,
     text TEXT NOT NULL,
+    source_audio_end_ms INTEGER,
     PRIMARY KEY (session_id, segment_id)
 );
 CREATE INDEX IF NOT EXISTS idx_transcripts_time ON transcripts (session_id, end_ms);
@@ -84,6 +87,7 @@ CREATE TABLE IF NOT EXISTS answers (
     strategy TEXT,
     rag_search_ms INTEGER,
     retries INTEGER NOT NULL DEFAULT 0,
+    evaluation TEXT,
     PRIMARY KEY (session_id, question_id)
 );
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -103,9 +107,16 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
     vector BLOB NOT NULL,
     PRIMARY KEY (session_id, chunk_id)
 );
+CREATE TABLE IF NOT EXISTS session_evaluation (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    strategy TEXT NOT NULL,
+    settings TEXT NOT NULL
+);
 """
 
 ADDED_COLUMNS = {
+    "frames": (("first_timestamp_ns", "INTEGER"),),
+    "transcripts": (("source_audio_end_ms", "INTEGER"),),
     "questions": (("question_type", "TEXT"),),
     "answers": (
         ("status", "TEXT NOT NULL DEFAULT 'completed'"),
@@ -116,6 +127,7 @@ ADDED_COLUMNS = {
         ("strategy", "TEXT"),
         ("rag_search_ms", "INTEGER"),
         ("retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("evaluation", "TEXT"),
     ),
 }
 
@@ -127,6 +139,7 @@ TABLES = (
     "answers",
     "text_chunks",
     "chunk_embeddings",
+    "session_evaluation",
 )
 
 
@@ -134,12 +147,13 @@ TABLES = (
 class StoredFrame:
     frame_id: str
     image_path: str
-    frame_type: FrameType
+    frame_type: FrameType | None
     source: FrameSource
     decision: FrameDecision
     group_id: str | None
     first_capture_seq: int
     first_timestamp_ms: int
+    first_timestamp_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +192,7 @@ class AnswerRecord:
     strategy: str | None
     rag_search_ms: int | None = None
     retries: int = 0
+    evaluation: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +242,17 @@ class ContextStore:
         if session_id != self.session_id:
             raise ValueError(f"session mismatch: {session_id!r} != {self.session_id!r}")
 
+    def set_evaluation(self, strategy: str, settings: dict) -> None:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO session_evaluation VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET settings = excluded.settings "
+                "WHERE strategy = excluded.strategy",
+                (self.session_id, strategy, json.dumps(settings, ensure_ascii=False)),
+            )
+            if not cur.rowcount:
+                raise ValueError("cannot change evaluation strategy for an existing session")
+
     def add_event(self, event: IngestEvent) -> bool:
         return self.add_events((event,)).saved == 1
 
@@ -255,17 +281,20 @@ class ContextStore:
     def _insert_frame(self, record: FrameRecord) -> bool:
         if record.decision != FrameDecision.REUSED:
             self._conn.execute(
-                "INSERT OR IGNORE INTO frames VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO frames (session_id, frame_id, image_path, frame_type, source, "
+                "decision, group_id, first_capture_seq, first_timestamp_ms, first_timestamp_ns) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.session_id,
                     record.frame_id,
                     record.image_path,
-                    record.frame_type.value,
+                    record.frame_type.value if record.frame_type is not None else "Unclassified",
                     record.source.value,
                     record.decision.value,
                     record.group_id,
                     record.capture_seq,
                     record.timestamp_ms,
+                    record.timestamp_ns,
                 ),
             )
         cur = self._conn.execute(
@@ -289,13 +318,15 @@ class ContextStore:
 
     def _insert_transcript(self, segment: TranscriptSegment) -> bool:
         cur = self._conn.execute(
-            "INSERT OR IGNORE INTO transcripts VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO transcripts (session_id, segment_id, start_ms, end_ms, text, "
+            "source_audio_end_ms) VALUES (?, ?, ?, ?, ?, ?)",
             (
                 segment.session_id,
                 segment.segment_id,
                 segment.start_ms,
                 segment.end_ms,
                 segment.text,
+                segment.source_audio_end_ms,
             ),
         )
         return cur.rowcount == 1
@@ -334,6 +365,7 @@ class ContextStore:
         strategy: str | None = None,
         rag_search_ms: int | None = None,
         retries: int = 0,
+        evaluation: dict | None = None,
     ) -> bool:
         self._check_session(event.session_id)
         context_tag = None
@@ -352,12 +384,18 @@ class ContextStore:
             status, text, error_code = AnswerStatus.FAILED, "", event.code
         else:
             raise TypeError(f"unsupported answer event: {type(event).__name__}")
+        if evaluation is not None and not isinstance(event, AnswerResult):
+            frame_ids = evaluation.get("used_frame_ids", ())
+            segment_ids = evaluation.get("used_segment_ids", ())
+            first_latency = evaluation.get("first_response_latency_ms")
+            if isinstance(event, AnswerFailed):
+                text = evaluation.get("partial_answer", "")
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO answers (session_id, question_id, answer, context_tag, "
                 "used_frame_ids, used_segment_ids, first_response_latency_ms, elapsed_ms, "
-                "status, error_code, input_tokens, output_tokens, model, strategy, rag_search_ms, retries) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, error_code, input_tokens, output_tokens, model, strategy, rag_search_ms, retries, evaluation) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     event.session_id,
                     event.question_id,
@@ -375,6 +413,7 @@ class ContextStore:
                     strategy,
                     rag_search_ms,
                     retries,
+                    json.dumps(evaluation, ensure_ascii=False) if evaluation is not None else None,
                 ),
             )
             return cur.rowcount == 1
@@ -425,7 +464,7 @@ class ContextStore:
         with self._lock:
             row = self._conn.execute(
                 "SELECT frame_id, image_path, frame_type, source, decision, group_id, "
-                "first_capture_seq, first_timestamp_ms FROM frames "
+                "first_capture_seq, first_timestamp_ms, first_timestamp_ns FROM frames "
                 "WHERE session_id = ? AND frame_id = ?",
                 (self.session_id, frame_id),
             ).fetchone()
@@ -461,7 +500,7 @@ class ContextStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT frame_id, image_path, frame_type, source, decision, group_id, "
-                "first_capture_seq, first_timestamp_ms FROM frames "
+                "first_capture_seq, first_timestamp_ms, first_timestamp_ns FROM frames "
                 "WHERE session_id = ? AND source = ? AND first_timestamp_ms <= ? "
                 "ORDER BY first_timestamp_ms DESC, first_capture_seq DESC LIMIT ?",
                 (self.session_id, FrameSource.PERIODIC.value, until_ms, limit),
@@ -469,17 +508,22 @@ class ContextStore:
         return tuple(_stored_frame(r) for r in reversed(rows))
 
     def representative_frames_between(
-        self, since_ms: int | None, until_ms: int, limit: int | None = None
+        self, since_ms: int | None, until_ms: int, limit: int | None = None, *,
+        window_ns: tuple[int, int] | None = None,
     ) -> tuple[StoredFrame, ...]:
         sql = (
             "SELECT frame_id, image_path, frame_type, source, decision, group_id, "
-            "first_capture_seq, first_timestamp_ms FROM frames "
+            "first_capture_seq, first_timestamp_ms, first_timestamp_ns FROM frames "
             "WHERE session_id = ? AND source = ? AND first_timestamp_ms <= ?"
         )
         params: list[object] = [self.session_id, FrameSource.PERIODIC.value, until_ms]
         if since_ms is not None:
             sql += " AND first_timestamp_ms > ?"
             params.append(since_ms)
+        if window_ns is not None:
+            sql += " AND first_timestamp_ms >= ?"
+            sql += " AND COALESCE(first_timestamp_ns, first_timestamp_ms * 1000000) BETWEEN ? AND ?"
+            params.extend((window_ns[0] // 1_000_000, *window_ns))
         sql += " ORDER BY first_timestamp_ms DESC, first_capture_seq DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -489,22 +533,26 @@ class ContextStore:
         return tuple(_stored_frame(r) for r in reversed(rows))
 
     def transcripts_between(
-        self, since_ms: int | None, until_ms: int
+        self, since_ms: int | None, until_ms: int, *, cutoff_source_audio: bool = False
     ) -> tuple[TranscriptSegment, ...]:
         sql = (
-            "SELECT session_id, segment_id, start_ms, end_ms, text FROM transcripts "
+            "SELECT session_id, segment_id, start_ms, end_ms, text, source_audio_end_ms FROM transcripts "
             "WHERE session_id = ? AND end_ms <= ?"
         )
         params: list[object] = [self.session_id, until_ms]
         if since_ms is not None:
             sql += " AND end_ms > ?"
             params.append(since_ms)
+        if cutoff_source_audio:
+            sql += " AND COALESCE(source_audio_end_ms, end_ms) <= ?"
+            params.append(until_ms)
         sql += " ORDER BY start_ms, segment_id"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return tuple(TranscriptSegment(*r) for r in rows)
 
-    def recent_qa(self, limit: int = 5, until_ms: int | None = None) -> tuple[QAPair, ...]:
+    def recent_qa(self, limit: int = 5, until_ms: int | None = None, *,
+                  include_boundary: bool = False) -> tuple[QAPair, ...]:
         sql = (
             "SELECT q.question_id, q.text, a.answer, a.context_tag, q.submitted_ms "
             "FROM answers a JOIN questions q "
@@ -513,9 +561,12 @@ class ContextStore:
         )
         params: list[object] = [self.session_id, AnswerStatus.COMPLETED.value]
         if until_ms is not None:
-            sql += " AND q.submitted_ms < ?"
+            sql += " AND q.submitted_ms <= ?" if include_boundary else " AND q.submitted_ms < ?"
             params.append(until_ms)
-        sql += " ORDER BY q.submitted_ms DESC LIMIT ?"
+        sql += " ORDER BY q.submitted_ms DESC"
+        if include_boundary:
+            sql += ", q.rowid DESC"
+        sql += " LIMIT ?"
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -563,7 +614,7 @@ class ContextStore:
                 "SELECT a.question_id, q.text, q.question_type, q.submitted_ms, a.status, a.answer, "
                 "a.error_code, a.context_tag, a.used_frame_ids, a.used_segment_ids, "
                 "a.first_response_latency_ms, a.elapsed_ms, a.input_tokens, a.output_tokens, "
-                "a.model, a.strategy, a.rag_search_ms, a.retries FROM answers a LEFT JOIN questions q "
+                "a.model, a.strategy, a.rag_search_ms, a.retries, a.evaluation FROM answers a LEFT JOIN questions q "
                 "ON q.session_id = a.session_id AND q.question_id = a.question_id "
                 "WHERE a.session_id = ? ORDER BY q.submitted_ms, a.question_id",
                 (self.session_id,),
@@ -588,6 +639,7 @@ class ContextStore:
                 strategy=r[15],
                 rag_search_ms=r[16],
                 retries=r[17],
+                evaluation=json.loads(r[18]) if r[18] is not None else None,
             )
             for r in rows
         )
@@ -625,10 +677,11 @@ def _stored_frame(row: tuple) -> StoredFrame:
     return StoredFrame(
         frame_id=row[0],
         image_path=row[1],
-        frame_type=FrameType(row[2]),
+        frame_type=None if row[2] == "Unclassified" else FrameType(row[2]),
         source=FrameSource(row[3]),
         decision=FrameDecision(row[4]),
         group_id=row[5],
         first_capture_seq=row[6],
         first_timestamp_ms=row[7],
+        first_timestamp_ns=row[8],
     )

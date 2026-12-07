@@ -164,7 +164,7 @@ class ExperimentTests(unittest.TestCase):
                 service_dir = self.root / f"worker_{mode}"
                 service_dir.mkdir()
                 processor = FrameProcessor(
-                    backend=backend, classifier_factory=Unclassified, interval_s=0.01, **options
+                    backend=backend, classifier_factory=Unclassified, interval_s=0.01, **options,
                 )
                 processor.set_region(self.region)
                 output, errors = Queue(), Queue()

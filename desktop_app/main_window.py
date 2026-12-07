@@ -10,16 +10,19 @@ from math import ceil
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QByteArray, QPoint, QRect, QSettings, QTimer, Qt, QSize, Signal, Slot
+from PySide6.QtCore import QByteArray, QPoint, QRect, QSettings, QSignalBlocker, QTimer, Qt, QSize, Signal, Slot
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextBlock, QTextBlockFormat, QTextCursor,
     QTextDocument, QTextOption,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
+    QInputDialog,
     QLabel,
     QHBoxLayout,
+    QLineEdit,
     QMainWindow,
     QDialog,
     QMessageBox,
@@ -41,8 +44,9 @@ from interface_spec.contracts import (
     SessionState,
 )
 
-from .controller import DesktopController
+from .controller import DesktopController, EVALUATION_MODES
 from .region_selector import RegionSelector
+from .settings import save_openai_api_key
 from .styles import style_vertical_scrollbar
 from .tutorial import TutorialDialog
 from .window_selector import WindowSelectionDialog
@@ -489,13 +493,19 @@ class MainWindow(QMainWindow):
         self.state_label.setObjectName("sessionState")
         self.elapsed_label = QLabel("00:00:00")
         self.elapsed_label.setObjectName("runtime")
+        self.evaluation_mode_select = QComboBox()
+        self.evaluation_mode_select.setAccessibleName("평가 모드")
+        for mode, label in EVALUATION_MODES.items():
+            self.evaluation_mode_select.addItem(label, mode)
+        self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(controller.evaluation_mode))
+        self.evaluation_mode_select.setVisible(controller.supports_evaluation_modes)
+        self.evaluation_mode_select.currentIndexChanged.connect(self._select_evaluation_mode)
         self.collection_label = QLabel("준비됨 — 영역을 선택해 시작하세요")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         right_layout.addWidget(self.collection_label)
         self.model_status_label = QLabel()
         self.model_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.model_status_label.hide()
-        right_layout.addWidget(self.model_status_label)
         self.collection_label.setObjectName("collectionStatus")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.region_button_top = QPushButton()
@@ -518,6 +528,11 @@ class MainWindow(QMainWindow):
         self.session_button.setToolTip("시작")
         self._set_icon_button(self.session_button, "play")
         self._set_icon_button(self.stop_button, "square")
+        self.settings_button = QPushButton()
+        self.settings_button.setToolTip("OpenAI API 키 설정")
+        self.settings_button.setAccessibleName("OpenAI API 키 설정")
+        self._set_icon_button(self.settings_button, "settings")
+        self.settings_button.clicked.connect(self._edit_openai_api_key)
         self.info_button = QPushButton()
         self.info_button.setToolTip("사용 안내")
         self.info_button.setAccessibleName("사용 안내")
@@ -543,6 +558,8 @@ class MainWindow(QMainWindow):
         runtime_row.addWidget(self.state_label)
         runtime_row.addWidget(self.elapsed_label)
         runtime_row.addStretch(1)
+        runtime_row.addWidget(self.model_status_label)
+        runtime_row.addWidget(self.evaluation_mode_select)
         actions_row = QHBoxLayout()
         actions_row.setSpacing(4)
         actions_row.addWidget(self.region_button_top)
@@ -550,6 +567,7 @@ class MainWindow(QMainWindow):
         actions_row.addWidget(self.session_button)
         actions_row.addWidget(self.stop_button)
         actions_row.addWidget(self.mic_button)
+        actions_row.addWidget(self.settings_button)
         actions_row.addWidget(self.info_button)
         actions_row.addStretch(1)
         actions_row.addWidget(self.mode_button)
@@ -575,6 +593,7 @@ class MainWindow(QMainWindow):
         controller.error_raised.connect(self._show_error)
         controller.runtime_notice.connect(self._show_runtime_notice)
         controller.frame_capture_status_changed.connect(self._show_frame_capture_status)
+        controller.evaluation_mode_changed.connect(self._show_evaluation_mode)
         controller.answer_event_received.connect(self._handle_answer_event)
 
         self._display_timer = QTimer(self)
@@ -590,6 +609,7 @@ class MainWindow(QMainWindow):
         self._stream_render_timer.setInterval(80)
         self._stream_render_timer.timeout.connect(self._render_streaming_answer)
         self._set_state(controller.state)
+        self._show_model_status(controller.model_status)
         self._update_buttons()
         for message in controller.startup_notices:
             self._show_runtime_notice(message)
@@ -651,6 +671,19 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._show_error(str(exc))
 
+    @Slot(int)
+    def _select_evaluation_mode(self, _index: int) -> None:
+        try:
+            self.controller.set_evaluation_mode(self.evaluation_mode_select.currentData())
+        except (RuntimeError, ValueError) as exc:
+            self._show_evaluation_mode(self.controller.evaluation_mode)
+            self._show_error(str(exc))
+
+    @Slot(str)
+    def _show_evaluation_mode(self, mode: str) -> None:
+        with QSignalBlocker(self.evaluation_mode_select):
+            self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(mode))
+
     @Slot()
     def _toggle_session(self) -> None:
         if self.controller.state == SessionState.IDLE:
@@ -700,7 +733,7 @@ class MainWindow(QMainWindow):
         if not text or self._awaiting_question_id is not None:
             return
         if self.controller.needs_openai_api_key:
-            self._show_runtime_notice("실제 질의응답을 사용하려면 로컬 .env에 OPENAI_API_KEY를 설정한 뒤 앱을 다시 실행하세요.")
+            self._show_runtime_notice("실제 질의응답을 사용하려면 도구 모음의 API 키 설정을 열어 주세요.")
             return
         try:
             if self._draft_id is None:
@@ -1078,6 +1111,26 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
 
     @Slot()
+    def _edit_openai_api_key(self) -> None:
+        if self._awaiting_question_id is not None:
+            return
+        key, accepted = QInputDialog.getText(
+            self, "OpenAI API 키", "이 PC에서 사용할 API 키를 입력하세요.",
+            QLineEdit.EchoMode.Password,
+        )
+        if not accepted:
+            return
+        try:
+            save_openai_api_key(key)
+        except ValueError as exc:
+            self._show_error(str(exc))
+        except OSError:
+            self._show_error("이 설치 폴더에 API 키를 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요.")
+        else:
+            self._show_runtime_notice("OpenAI API 키를 이 PC에 저장했습니다.")
+            self._update_buttons()
+
+    @Slot()
     def _show_tutorial(self) -> None:
         dialog = TutorialDialog(self)
         dialog.exec()
@@ -1091,11 +1144,12 @@ class MainWindow(QMainWindow):
                 if self.controller.start_requested else "모델 준비 중…"
             )
         elif status == "failed":
-            self.model_status_label.setText("모델 준비 실패 · 시작 버튼으로 다시 시도하세요")
+            self.model_status_label.setText("모델 준비 실패 · 안내 메시지를 확인하세요")
         self.model_status_label.setVisible(status in ("preparing", "failed"))
         self._update_buttons()
 
     def _set_question_busy(self, busy: bool) -> None:
+        self.settings_button.setEnabled(not busy)
         self.question_input.setEnabled(not busy and self.controller.state == SessionState.RUNNING)
         self.send_button.setEnabled(busy or self.controller.state == SessionState.RUNNING)
         self.send_button.setProperty("busy", busy)
@@ -1189,6 +1243,10 @@ class MainWindow(QMainWindow):
 
     def _update_buttons(self) -> None:
         state = self.controller.state
+        self.settings_button.setEnabled(self._awaiting_question_id is None)
+        can_select_mode = self.controller.can_select_evaluation_mode
+        self.evaluation_mode_select.setEnabled(can_select_mode)
+        self.evaluation_mode_select.setToolTip("평가 모드" if can_select_mode else "현재 세션의 평가 모드")
         can_change_capture = state in (SessionState.IDLE, SessionState.PAUSED) and not self._busy
         self.region_button.setEnabled(can_change_capture)
         self.region_button_top.setEnabled(can_change_capture)

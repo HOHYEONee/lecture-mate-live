@@ -16,7 +16,7 @@ COLUMNS = (
 
 
 def session_ids(db_path: Path) -> list[str]:
-    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = conn.execute("SELECT DISTINCT session_id FROM answers ORDER BY session_id").fetchall()
     finally:

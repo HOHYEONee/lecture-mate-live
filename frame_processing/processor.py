@@ -20,6 +20,7 @@ from .classification import (
 )
 from .comparison import DEFAULT_GROUP_THRESHOLD, DEFAULT_REPRESENTATIVE_THRESHOLD, SSIMComparator
 from .pipeline import FramePipeline, FrameProcessingError
+from .recent_window import RecentWindowCapture
 from .storage import JPEGFrameStore
 
 log = logging.getLogger(__name__)
@@ -41,14 +42,17 @@ class FrameProcessor(FrameProcessorAPI):
                  classifier_factory: Callable[[], FrameClassifier] | None = None,
                  interval_s: float = 1.0,
                  queue_timeout_s: float = .2, comparison_max_side: int | None = 960,
-                 jpeg_quality: int = 90) -> None:
+                 jpeg_quality: int = 90, store_every_frame: bool = False) -> None:
         if not isfinite(interval_s) or interval_s <= 0:
             raise ValueError("interval_s must be finite and positive")
         if not isfinite(queue_timeout_s) or queue_timeout_s < 0:
             raise ValueError("queue_timeout_s must be finite and non-negative")
         if not 1 <= jpeg_quality <= 100:
             raise ValueError("jpeg_quality must be in [1, 100]")
-        if ssim_threshold is not None:
+        self._store_every_frame = store_every_frame
+        if store_every_frame:
+            self._comparator = None
+        elif ssim_threshold is not None:
             if group_threshold is not None or representative_threshold is not None:
                 raise ValueError("use ssim_threshold alone or configure group and representative thresholds")
             self._comparator = SSIMComparator(ssim_threshold, comparison_max_side)
@@ -67,7 +71,7 @@ class FrameProcessor(FrameProcessorAPI):
         self._jpeg_quality = jpeg_quality
         self._cv = Condition()
         self._region: CaptureRegion | None = None
-        self._pipeline: FramePipeline | None = None
+        self._pipeline: FramePipeline | RecentWindowCapture | None = None
         self._thread: Thread | None = None
         self._queue: Queue[IngestEvent] | None = None
         self._on_error: ErrorCallback | None = None
@@ -80,6 +84,24 @@ class FrameProcessor(FrameProcessorAPI):
         self._pending: FrameRecord | None = None
         self._next_due = 0.0
         self._report_context = local()
+
+    @property
+    def capture_settings(self) -> dict:
+        settings = {"interval_s": self._interval, "jpeg_quality": self._jpeg_quality, "format": "jpeg",
+                    "backend": type(self._backend).__name__, "store_every_frame": self._store_every_frame,
+                    "window_capture": bool(getattr(self._backend, "dynamic_dimensions", False))}
+        if self._comparator is not None:
+            settings.update(ssim_group_threshold=self._comparator.threshold,
+                            ssim_representative_threshold=self._comparator.representative_threshold,
+                            ssim_max_side=self._comparator.max_side)
+        if self._classifier is not None:
+            settings["classifier"] = getattr(self._classifier, "runtime_settings", None)
+        return settings
+
+    def wait_for_periodic_delivery(self, timeout: float) -> bool:
+        """Let an in-flight capture finish saving and publishing before selection."""
+        with self._cv:
+            return self._cv.wait_for(lambda: not self._periodic_busy, timeout) and self._fault is None
 
     @property
     def pending_record(self) -> FrameRecord | None:
@@ -109,14 +131,16 @@ class FrameProcessor(FrameProcessorAPI):
                 store = JPEGFrameStore(session_dir, self._jpeg_quality)
                 if any(store.frames_dir.iterdir()):
                     raise ValueError("start requires a fresh session; use pause/resume for the current session")
-                try:
-                    self.prepare_model(self._region)
-                    classifier = self._classifier
-                except Exception as exc:
-                    raise FrameProcessingError("PROCESSING_FAILED",
-                                               f"frame classifier initialization failed: {exc}") from exc
-                self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
-                                               store, self._comparator, classifier)
+                if self._store_every_frame:
+                    self._pipeline = RecentWindowCapture(session_id, self._region, clock, self._backend, store)
+                else:
+                    try:
+                        self.prepare_model(self._region)
+                    except Exception as exc:
+                        raise FrameProcessingError("PROCESSING_FAILED",
+                                                   f"frame classifier initialization failed: {exc}") from exc
+                    self._pipeline = FramePipeline(session_id, self._region, clock, self._backend,
+                                                   store, self._comparator, self._classifier)
                 self._queue, self._on_error = output_queue, on_error
                 self._running, self._closing, self._prepared = True, False, False
                 self._fault = self._pending = None
@@ -127,23 +151,43 @@ class FrameProcessor(FrameProcessorAPI):
             self._report(error, session_id, on_error)
             raise
 
+    @property
+    def gpu_failed(self) -> bool:
+        return self._gpu_fault is not None
+
+    def release_model(self) -> None:
+        with self._cv:
+            if self._pipeline is not None:
+                raise RuntimeError("stop the frame session before releasing its model")
+            classifier, self._classifier = self._classifier, None
+            self._warmed_size = None
+        close = getattr(classifier, "close", None)
+        if close is not None:
+            close()
+
     def prepare_model(self, region: CaptureRegion | None = None) -> None:
         with self._cv:
             if self._pipeline is not None:
                 raise RuntimeError("stop the frame session before preparing its model")
             if self._gpu_fault is not None:
                 raise RuntimeError("Frame GPU context failed. Restart the application.") from self._gpu_fault
+            if self._store_every_frame:
+                return
             classifier = self._classifier
             if classifier is None:
                 started = perf_counter()
                 try:
                     classifier = self._classifier_factory()
+                    self._classifier = classifier
                     prepare = getattr(classifier, "prepare", None)
                     if callable(prepare):
                         prepare()
                 except UnrecoverableClassificationError as exc:
                     self._gpu_fault = exc
                     raise RuntimeError("Frame GPU context failed. Restart the application.") from exc
+                except Exception:
+                    self.release_model()
+                    raise
                 log.info("frame classifier_load_ms=%.1f", (perf_counter() - started) * 1000)
             warm_up = getattr(classifier, "warm_up", None)
             if region is not None and callable(warm_up):
@@ -154,7 +198,6 @@ class FrameProcessor(FrameProcessorAPI):
                         warm_up(*size)
                     except UnrecoverableClassificationError as exc:
                         self._gpu_fault = exc
-                        self._classifier = None
                         raise RuntimeError("Frame GPU context failed. Restart the application.") from exc
                     log.info("frame classifier_warmup_ms=%.1f", (perf_counter() - started) * 1000)
                     self._warmed_size = size
@@ -240,6 +283,8 @@ class FrameProcessor(FrameProcessorAPI):
             raise error
 
     def capture_now(self, source: FrameSource) -> FrameRecord | None:
+        if self._store_every_frame:
+            raise RuntimeError("this capture strategy uses periodic frames only")
         if source not in (FrameSource.QUESTION_START, FrameSource.QUESTION_SUBMIT):
             raise ValueError("capture_now accepts only QUESTION_START or QUESTION_SUBMIT")
         with self._cv:
@@ -277,6 +322,9 @@ class FrameProcessor(FrameProcessorAPI):
         # Called under the Condition; fatal faults dominate a queue saturation.
         if self._fault is None or self._fault.code == "QUEUE_FULL":
             self._fault = error
+        if error.code == "PROCESSING_FAILED":
+            self._classifier = None
+            self._warmed_size = None
         self._running = self._prepared = False
 
     def _report(self, error: FrameProcessingError, session_id: str,

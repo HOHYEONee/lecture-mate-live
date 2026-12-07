@@ -98,7 +98,7 @@ qa.start(session_id, session_dir, output_queue, on_answer_event, on_error)
 
 `desktop_app/adapters.py`의 `MockContextQA()` 자리에 `create_context_qa()`를 넣으면 연결됩니다. 콜백 스레드, 이벤트별 UI 처리, 오류 코드, 환경변수는 [연결 가이드](../docs/context_qa_usage.md)에 정리했습니다.
 
-필요한 것: `openai==3.49.0`, 환경변수 `OPENAI_API_KEY`, 과거 검색에 `sentence-transformers`. 데모 추천 모델은 `CLUE_MODEL=gpt-6.1-sol`, `CLUE_REASONING_EFFORT=medium`입니다.
+필요한 것: `openai==3.49.0`, 환경변수 `OPENAI_API_KEY`, 과거 검색에 `sentence-transformers`. 기본 API 모델은 `gpt-6.2-sol`이며 `CLUE_MODEL`로 재정의할 수 있습니다. 데모에서 추론 수준을 고정하려면 `CLUE_REASONING_EFFORT=medium`을 사용합니다.
 
 ## 테스트와 확인
 

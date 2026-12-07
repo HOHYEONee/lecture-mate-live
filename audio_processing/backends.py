@@ -122,6 +122,11 @@ class FasterWhisperTranscriber:
             logging.getLogger(__name__).info("Whisper ready device=%s precision=%s", self.actual_device, self.actual_compute_type)
             self._notice(f"인식 준비 완료: {self.model_name} · {'GPU' if self.actual_device == 'cuda' else 'CPU'}")
 
+    def close(self) -> None:
+        self._model = None
+        self.actual_device = self.actual_compute_type = None
+        self.reset_context()
+
     # [내부 / 외부(WhisperModel.transcribe)] 음성을 인식해 텍스트와 단어별 상대 시간을 SpeechSpan으로 반환한다.
     def _decode(self, samples):
         # [설정] beam_size: 5 (후보 탐색 폭; 증가 시 인식 시간 증가 가능), temperature: 0.0 (결정적 인식).

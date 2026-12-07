@@ -9,6 +9,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from queue import Full, Queue
 import logging
 from time import perf_counter
@@ -16,7 +17,7 @@ from threading import Event, RLock, Thread
 
 from interface_spec.contracts import ModuleError, ModuleName
 from .backends import FasterWhisperTranscriber, WasapiLoopbackSource
-from .chunks import Chunker, TranscriptAssembler
+from .chunks import SAMPLE_RATE, Chunker, TranscriptAssembler
 
 _END_CAPTURE = object()
 
@@ -56,6 +57,20 @@ class AudioProcessor:
         self.start_failure_stage = None
 
 
+    @property
+    def capture_settings(self):
+        return {
+            "enabled": True, "backend": type(self._source).__name__, "device_id": self._device_id,
+            "transcriber": type(self._transcriber).__name__,
+            "model": getattr(self._transcriber, "model_name", None),
+            "device": getattr(self._transcriber, "actual_device", None),
+            "device_index": getattr(self._transcriber, "device_index", None),
+            "compute_type": getattr(self._transcriber, "actual_compute_type", None),
+            "language": getattr(self._transcriber, "language", None),
+            "sample_rate": SAMPLE_RATE, "period_s": self._period,
+            "overlap_s": self._overlap, "boundary_holdback_ms": self._boundary_holdback_ms,
+        }
+
     # [외부 호출] 앱에서 받은 출력 장치 ID를 저장하며 실행 중에는 변경을 막는다.
     def set_device(self, device_id: str) -> None:
         with self._lock:
@@ -63,7 +78,6 @@ class AudioProcessor:
                 raise RuntimeError("change audio device only while idle")
             self._device_id = str(device_id)
 
-    # [외부 호출] 세션·공통 시계·큐·오류 콜백을 받아 모델·장치를 준비하고 수집·전사 워커를 시작한다.
     def prepare_model(self) -> None:
         with self._lock:
             if self._state != "idle":
@@ -109,6 +123,18 @@ class AudioProcessor:
         with self._lock:
             if self._state == "idle":
                 self._source.close()
+
+    def release_model(self) -> None:
+        with self._lock:
+            if self._state != "idle":
+                raise RuntimeError("stop the audio session before releasing its model")
+            try:
+                self._source.close()
+            finally:
+                close = getattr(self._transcriber, "close", None)
+                if close is not None:
+                    close()
+                self._model_ready = False
 
     def start(self, session_id, clock, output_queue, on_error) -> None:
         with self._lock:
@@ -230,8 +256,9 @@ class AudioProcessor:
                 self._enqueue(chunk)
             self._jobs.put(_END_CAPTURE)
     # [내부 → 외부(output_queue.put)] 확정 전사를 공통 큐로 전달하고 최근 200자를 다음 인식 문맥으로 반영한다.
-    def _deliver(self, events):
+    def _deliver(self, events, source_end_ms=None):
         for event in events:
+            event = replace(event, source_audio_end_ms=source_end_ms)
             if self.undelivered_events:
                 self.undelivered_events.append(event)
             else:
@@ -256,18 +283,20 @@ class AudioProcessor:
 
     # [내부] 대기 청크를 전사하고 중복·경계를 정리해 전달하며 실패한 오디오는 보관한다.
     def _transcribe(self):
+        source_end_ms = None
         while True:
             chunk = self._jobs.get()
             try:
                 if chunk is None:
                     # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
                     # [다른 파일] processor.AudioProcessor._transcribe → chunks.TranscriptAssembler.flush: 마지막 보류 단어 확정.
-                    self._deliver(self._assembler.flush())
+                    self._deliver(self._assembler.flush(), source_end_ms)
                     return
                 if chunk is _END_CAPTURE:
                     # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
                     # [다른 파일] processor.AudioProcessor._transcribe → chunks.TranscriptAssembler.flush: 마지막 보류 단어 확정.
-                    self._deliver(self._assembler.flush())
+                    self._deliver(self._assembler.flush(), source_end_ms)
+                    source_end_ms = None
                     continue
                 try:
                     # [다른 파일 / 기본 구현] processor.AudioProcessor._transcribe → backends.FasterWhisperTranscriber.transcribe: 오디오 청크를 전사.
@@ -281,7 +310,10 @@ class AudioProcessor:
                     self._halt.set()
                     continue
                 # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
-                self._deliver(events)
+                # Round up to keep a chunk crossing the send boundary out of evaluation.
+                duration_ms = (len(chunk.samples) * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+                source_end_ms = chunk.start_ms + duration_ms
+                self._deliver(events, source_end_ms)
             finally:
                 self._jobs.task_done()
 

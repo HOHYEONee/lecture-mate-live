@@ -71,7 +71,7 @@
 | `TranscriptSegment` | 세션/발화 ID, `start_ms`, `end_ms`, 확정된 `text` | 음성 처리 → 맥락 관리 |
 | `RAGChunkRecord` | 청크 ID, 원문 구간, 출처 발화 ID, 텍스트, 임베딩 및 임베딩 모델명 | RAG 엔진 → 맥락 관리(저장) |
 | `RAGSearchHit` | 검색 청크 ID, 원문 구간, 텍스트, 출처 발화 ID, 검색 점수 | RAG 엔진 → 맥락 관리(Q&A) |
-| `QuestionRequest` | 세션/질문 ID, 질문 텍스트, 입력/제출 ms, 해당 시점의 `FrameRecord` 2개 | 앱 → 맥락 관리 |
+| `QuestionRequest` | 세션/질문 ID, 질문 텍스트, 입력/제출 ms, 각각 선택적인 `FrameRecord`, Recent-window의 제출 ns | 앱 → 맥락 관리 |
 | `AnswerDelta` | 질문 ID, 순서 번호, 추가된 텍스트 조각 | 맥락 관리 → 앱 |
 | `AnswerResult` | 최종 답변, 연속도 태그, 제공한 자료 ID들, 첫 응답/완료 지연 | 맥락 관리 → 앱 |
 | `AnswerCancelled` | 질문 ID, 부분 답변, 취소까지 경과 시간 | 맥락 관리 → 앱 |
@@ -169,7 +169,7 @@ RAG 엔진은 맥락 관리 내부에서 호출하는 `RAGIndexAPI`를 구현한
 ### 5.1 즉시 캡처의 별도 경로
 
 - 질문 시점 스냅샷은 정기 수집 이벤트 큐를 기다리지 않는다.
-- 앱이 프레임 처리 모듈의 `capture_now()`를 호출하고 질문 시작·제출 결과를 `QuestionRequest`에 **직접** 포함한다. 선택한 창이 최소화된 시점에는 `FrameRecord` 대신 `None`을 전달한다.
+- 앱이 프레임 처리 모듈의 `capture_now()`를 호출하고 질문 시작·제출 결과를 `QuestionRequest`에 **직접** 포함한다. 선택한 창이 최소화된 시점에는 해당 필드에 `None`을 전달한다. Full의 두 스냅샷은 독립적이다. Recent-window는 두 필드를 `None`으로 두고 `submitted_ns`를 함께 전달한다. 최근 입력은 이 시각 이하로 제한한다.
 - 질문 스냅샷은 맥락 관리 모듈이 요청 수신 시 등록한다. 정기 큐로 동일 기록을 중복 전달하지 않는다.
 - 프레임 메타데이터 등록은 기존 `frames` 기록을 활용하며, 해당 즉시 캡처의 `capture_seq`는 `frame_history`에 기록한다.
 

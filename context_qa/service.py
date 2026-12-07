@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 
 from interface_spec.contracts import (
     AnswerCancelled,
@@ -24,8 +26,11 @@ from interface_spec.contracts import (
 )
 
 from .classifier import classify
+from .evaluation import PRICING_DATE, PRICING_SOURCE, capture_attempt, model_settings, total_cost, total_usage
 from .llm import LLMClient, LLMError, LLMStream, OpenAIClient, Usage, env_int
 from .prompt import PromptBundle, build_prompt
+from .recent_window import FRAME_WINDOW_MS, MAX_FRAMES, MODE, QA_PAIRS
+from .recent_window_store import PendingFrameWindow, RecentWindowStore
 from .selector import ContextSelection, select
 from .store import ContextStore
 from .tagfilter import TagFilter
@@ -49,6 +54,13 @@ class _QuestionTask:
     terminal: AnswerEvent | None = None
     rag_search_ms: int | None = None
     retries: int = 0
+    store: ContextStore | None = None
+    frame_window: PendingFrameWindow | None = None
+    bundle: PromptBundle | None = None
+    settings: dict = field(default_factory=dict)
+    attempts: list[dict] = field(default_factory=list)
+    first_latency: int | None = None
+    worker: threading.Thread | None = None
 
     def elapsed_ms(self) -> int:
         return (time.monotonic_ns() - self.started_ns) // 1_000_000
@@ -65,6 +77,7 @@ class ContextQAService:
         strategy: str = "full",
         rag: RAGIndexAPI | None = None,
         max_frames: int | None = None,
+        wait_for_capture: Callable[[float], bool] | None = None,
     ) -> None:
         self._llm = llm
         self._max_frames = max_frames or env_int("CLUE_MAX_FRAMES", DEFAULT_MAX_FRAMES)
@@ -72,11 +85,13 @@ class ContextQAService:
         self.last_selection: ContextSelection | None = None
         self.last_prompt: PromptBundle | None = None
         self.startup_notes: tuple[str, ...] = ()
-        self._rag = rag
+        self._rag = None if strategy == MODE else rag
         self._rag_active = False
         self._rag_queue: Queue[TranscriptSegment | None] | None = None
         self._rag_thread: threading.Thread | None = None
         self._strategy = strategy
+        self._wait_for_capture = wait_for_capture
+        self._session_settings: dict = {}
         self._recent_window_ms = recent_window_ms
         self._batch_size = batch_size
         self._poll_timeout_s = poll_timeout_s
@@ -92,6 +107,7 @@ class ContextQAService:
         self._qa_lock = threading.RLock()
         self._active: _QuestionTask | None = None
         self._qa_thread: threading.Thread | None = None
+        self._tasks: set[_QuestionTask] = set()
         self.last_usage: Usage | None = None
 
     @property
@@ -114,7 +130,25 @@ class ContextQAService:
             raise RuntimeError("context_qa service already started")
         self._session_id = session_id
         self._session_dir = Path(session_dir)
-        self._store = ContextStore(session_id, self._session_dir / "metadata.db")
+        store = (RecentWindowStore(session_id, self._session_dir) if self._strategy == MODE
+                 else ContextStore(session_id, self._session_dir / "metadata.db"))
+        try:
+            settings = {
+                "llm": model_settings(self._llm), "llm_max_attempts": LLM_ATTEMPTS,
+                "llm_retry_delay_s": RETRY_DELAY_S,
+                "frame_window_ms": FRAME_WINDOW_MS if self._strategy == MODE else None,
+                "max_frames": MAX_FRAMES if self._strategy == MODE else self._max_frames,
+                "transcript_window_ms": None if self._strategy == MODE else self._recent_window_ms,
+                "qa_pairs": QA_PAIRS if self._strategy == MODE else None,
+                "rag_configured": self._rag is not None,
+                "rag": getattr(self._rag, "runtime_settings", None),
+            }
+            store.set_evaluation(self._strategy, settings)
+        except Exception:
+            store.close()
+            raise
+        self._store = store
+        self._session_settings = settings
         self._queue = input_queue
         self._on_answer_event = on_answer_event
         self._on_error = on_error
@@ -127,6 +161,22 @@ class ContextQAService:
             target=self._ingest_loop, name="context-qa-ingest", daemon=True
         )
         self._ingest_thread.start()
+
+    def record_capture_settings(self, *, capture_region_change: dict | None = None, **settings) -> None:
+        with self._qa_lock:
+            self._session_settings.update(settings)
+            if capture_region_change is not None:
+                self._session_settings.setdefault("capture_regions", []).append(capture_region_change)
+            self._store.set_evaluation(self._strategy, self._session_settings)
+
+    @contextmanager
+    def recent_window_submission(self):
+        with self._qa_lock:
+            store = self._store
+            if not isinstance(store, RecentWindowStore):
+                raise RuntimeError("Recent-window capture is not running")
+            with store.submission_boundary():
+                yield
 
     def ask_async(self, request: QuestionRequest) -> None:
         task = _QuestionTask(request)
@@ -144,10 +194,16 @@ class ContextQAService:
                 task.done = True
                 self._emit(_failed(task, *reason))
                 return
+            task.store = self._store
+            if isinstance(task.store, RecentWindowStore):
+                task.frame_window = task.store.reserve_window(request)
             self._active = task
+            self._tasks.add(task)
+            self.last_usage = None
             self._qa_thread = threading.Thread(
                 target=self._answer, args=(task,), name="context-qa-answer", daemon=True
             )
+            task.worker = self._qa_thread
             self._qa_thread.start()
 
     def cancel_question(self, question_id: str) -> None:
@@ -174,13 +230,14 @@ class ContextQAService:
             self._stop_rag()
             with self._qa_lock:
                 active = self._active
-                qa_thread = self._qa_thread
+                tasks = tuple(self._tasks)
             if active is not None:
                 self.cancel_question(active.request.question_id)
-            if qa_thread is not None:
-                qa_thread.join(timeout=self._stop_timeout_s)
-            if active is not None and active.registered and active.terminal is not None:
-                self._record(active, active.terminal)
+            deadline = time.monotonic() + self._stop_timeout_s
+            for task in tasks:
+                task.worker.join(timeout=max(0, deadline - time.monotonic()))
+                if task.registered and task.terminal is not None:
+                    self._record(task, task.terminal)
         finally:
             self._ingest_thread = None
             if self._store is not None:
@@ -270,45 +327,59 @@ class ContextQAService:
 
     def _answer(self, task: _QuestionTask) -> None:
         request = task.request
-        stream: LLMStream | None = None
         try:
             with self._qa_lock:
-                if task.done or request.session_id != self._session_id:
+                if request.session_id != self._session_id:
                     return
-                store, session_dir, rag = self._store, self._session_dir, self.rag
+                store, session_dir, queue = task.store, self._session_dir, self._queue
             assert store is not None and session_dir is not None
-            question_type = classify(request.text)
-            store.add_question(request, question_type=question_type.value)
-            task.registered = True
-            selection = select(
-                request,
-                question_type,
-                store,
-                rag,
-                max_frames=self._max_frames,
-                recent_window_ms=self._recent_window_ms,
-            )
-            bundle = build_prompt(request, selection, session_dir)
+            recent_window = self._strategy == MODE
+            question_type = None if recent_window else classify(request.text)
+            with self._qa_lock:
+                if not store.add_question(request, question_type=question_type.value if question_type else None):
+                    self._finish(task, _failed(task, "duplicate_question", "question ID already submitted"))
+                    return
+                task.registered = True
+                task.settings = model_settings(self._llm)
+                if task.done:
+                    return
+            if recent_window:
+                if request.input_frame is not None or request.submit_frame is not None:
+                    raise LLMError("unexpected_snapshots", "Recent-window expects periodic frames only")
+                self._wait_for_ingest(task, queue)
+                if task.done:
+                    return
+                assert isinstance(store, RecentWindowStore) and task.frame_window is not None
+                try:
+                    selection = store.prepare_question(request, task.frame_window)
+                finally:
+                    store.release_window(task.frame_window)
+                    task.frame_window = None
+            else:
+                selection = select(
+                    request, question_type, store, self.rag, max_frames=self._max_frames,
+                    recent_window_ms=self._recent_window_ms,
+                )
+            bundle = build_prompt(request, selection, session_dir, recent_window=recent_window)
             with self._qa_lock:
                 if task.done:
                     return
                 self.last_selection = selection
                 self.last_prompt = bundle
-            task.rag_search_ms = selection.rag_search_ms
-            if self._llm is None:
-                self._llm = OpenAIClient()
-            tags = TagFilter()
-            first_latency: int | None = None
+                task.rag_search_ms = selection.rag_search_ms
+                if self._llm is None:
+                    self._llm = OpenAIClient()
+                llm = self._llm
+                task.settings = model_settings(llm)
 
             def deliver(text: str) -> bool:
-                nonlocal first_latency
                 with self._qa_lock:
                     if task.done:
                         return False
                     if not text:
                         return True
-                    if first_latency is None:
-                        first_latency = task.elapsed_ms()
+                    if task.first_latency is None:
+                        task.first_latency = task.elapsed_ms()
                     index = len(task.parts)
                     task.parts.append(text)
                     self._emit(AnswerDelta(request.session_id, request.question_id, index, text))
@@ -316,33 +387,49 @@ class ContextQAService:
 
             for attempt in range(LLM_ATTEMPTS):
                 tags = TagFilter()
+                stream: LLMStream | None = None
+                error_code = None
+                failure = None
+                with self._qa_lock:
+                    if task.done:
+                        return
+                    task.bundle = bundle
+                    task.attempts.append(capture_attempt(llm, None, None))
                 try:
-                    stream = self._llm.stream(bundle.request)
+                    stream = llm.stream(bundle.request)
                     for text in stream:
                         if text and not deliver(tags.feed(text)):
+                            error_code = "cancelled"
                             return
                     break
                 except LLMError as exc:
+                    error_code = exc.code
                     if not exc.transient or task.parts or attempt + 1 >= LLM_ATTEMPTS:
                         raise
-                    task.retries += 1
+                    failure = exc
+                except Exception:
+                    error_code = "internal_error"
+                    raise
+                finally:
+                    with self._qa_lock:
+                        task.usage = getattr(stream, "usage", None)
+                        task.attempts[-1] = capture_attempt(llm, stream, error_code)
                     _close_quietly(stream)
-                    stream = None
-                    if self._stopping.wait(RETRY_DELAY_S):
-                        raise
-                    if task.done:
-                        return
+                if self._stopping.wait(RETRY_DELAY_S):
+                    raise failure
+                if task.done:
+                    return
+                task.retries += 1
             if not deliver(tags.finish()):
                 return
-            task.usage = stream.usage
             result = AnswerResult(
                 session_id=request.session_id,
                 question_id=request.question_id,
                 answer="".join(task.parts).rstrip(),
-                context_tag=_resolve_tag(tags.tag, selection.next_tag),
+                context_tag=None if recent_window else _resolve_tag(tags.tag, selection.next_tag),
                 used_frame_ids=bundle.frame_ids,
                 used_segment_ids=bundle.segment_ids,
-                first_response_latency_ms=first_latency,
+                first_response_latency_ms=task.first_latency,
                 elapsed_ms=task.elapsed_ms(),
             )
             with self._qa_lock:
@@ -361,40 +448,67 @@ class ContextQAService:
         except Exception as exc:
             self._finish(task, _failed(task, "internal_error", f"{type(exc).__name__}: {exc}"))
         finally:
-            if stream is not None:
-                if task.usage is None:
-                    task.usage = getattr(stream, "usage", None)
-                _close_quietly(stream)
+            if isinstance(task.store, RecentWindowStore) and task.frame_window is not None:
+                task.store.release_window(task.frame_window)
             self._finish(task, None)
             if task.registered and task.terminal is not None and not isinstance(task.terminal, AnswerResult):
                 self._record(task, task.terminal)
+            with self._qa_lock:
+                self._tasks.discard(task)
 
     def _record(self, task: _QuestionTask, event: AnswerEvent) -> None:
-        if isinstance(event, AnswerDelta):
+        if task.store is None or isinstance(event, AnswerDelta):
             return
         with self._qa_lock:
             store = self._store
             if task.recorded or store is None or task.request.session_id != store.session_id:
                 return
-            task.recorded = True
-            usage = task.usage
+            bundle = task.bundle
+            attempts = list(task.attempts)
+            evaluation = {
+                "llm": task.settings, "attempts": attempts,
+                "submitted_ns": task.request.submitted_ns,
+                "api_cost_usd": total_cost(attempts),
+                "pricing_source": PRICING_SOURCE, "pricing_date": PRICING_DATE,
+                "used_frame_ids": bundle.frame_ids if bundle else (),
+                "image_count": len(bundle.frame_ids) if bundle else None,
+                "used_segment_ids": bundle.segment_ids if bundle else (),
+                "transcript_start_ms": bundle.transcript_start_ms if bundle else None,
+                "transcript_end_ms": bundle.transcript_end_ms if bundle else None,
+                "used_qa_ids": bundle.qa_ids if bundle else (),
+                "first_response_latency_ms": task.first_latency,
+                "error_message": event.message if isinstance(event, AnswerFailed) else None,
+            }
+            if isinstance(event, AnswerFailed):
+                evaluation["partial_answer"] = "".join(task.parts)
             try:
-                store.add_answer(
+                task.store.add_answer(
                     event,
-                    input_tokens=usage.input_tokens if usage else None,
-                    output_tokens=usage.output_tokens if usage else None,
-                    model=self._model_name(),
+                    input_tokens=total_usage(attempts, "input_tokens"),
+                    output_tokens=total_usage(attempts, "output_tokens"),
+                    model=task.settings.get("model"),
                     strategy=self._strategy,
                     rag_search_ms=task.rag_search_ms,
                     retries=task.retries,
+                    evaluation=evaluation,
                 )
+                task.recorded = True
             except Exception as exc:
                 self._report("db_write_failed", f"answer {event.question_id}: {exc}", True, event.question_id)
 
-    def _model_name(self) -> str | None:
-        if self._llm is None:
-            return None
-        return getattr(self._llm, "model", None) or type(self._llm).__name__
+    def _wait_for_ingest(self, task: _QuestionTask, queue: Queue) -> None:
+        timeout = self._stop_timeout_s
+        if self._wait_for_capture is not None and not self._wait_for_capture(timeout):
+            raise LLMError("capture_unavailable", "periodic frame delivery did not complete")
+        fence = threading.Event()
+        if task.done or self._stopping.is_set():
+            raise LLMError("stopping", "context_qa service is stopping")
+        try:
+            queue.put(fence, timeout=timeout)
+        except Full as exc:
+            raise LLMError("ingest_timeout", "ingest queue is full") from exc
+        if not fence.wait(timeout):
+            raise LLMError("ingest_timeout", "ingest did not reach the question boundary")
 
     def _finish(self, task: _QuestionTask, event: AnswerEvent | None) -> None:
         with self._qa_lock:
@@ -432,7 +546,17 @@ class ContextQAService:
                 except Empty:
                     break
             try:
-                self._write_batch(batch)
+                pending = []
+                for item in batch:
+                    if isinstance(item, threading.Event):
+                        if pending:
+                            self._write_batch(pending)
+                            pending = []
+                        item.set()
+                    else:
+                        pending.append(item)
+                if pending:
+                    self._write_batch(pending)
             finally:
                 for _ in batch:
                     self._queue.task_done()

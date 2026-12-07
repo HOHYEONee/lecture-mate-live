@@ -6,9 +6,10 @@ CLUE는 온라인 강의 화면과 시스템 오디오를 수집하고, 학습�
 
 ## 설치 및 실행
 
-1. Windows에 **Python 3.12 x64**와 Python Launcher를 설치합니다.
+1. Windows x64에 **Python 3.12**와 Python Launcher, CUDA 12.9를 지원하는 NVIDIA 드라이버를 설치합니다.
 2. 저장소를 내려받고 루트에서 **`CLUE 실행.cmd`**를 더블클릭합니다. 첫 실행에서 가상환경과 모델을 준비합니다.
-3. 앱에서 강의 창 또는 화면 영역을 선택하고 수집을 시작합니다. 실제 질의응답을 사용하려면 프로젝트 루트의 로컬 `.env`에 `OPENAI_API_KEY`를 설정한 뒤 앱을 실행합니다.
+3. 앱의 도구 모음에서 **OpenAI API 키 설정**을 열어 키를 저장합니다. 키를 등록하기 전에도 화면과 음성 수집을 사용할 수 있습니다.
+4. 강의 창 또는 화면 영역을 선택하고 수집을 시작합니다. 녹화 중 질문을 입력하면 응답이 스트리밍됩니다.
 
 PowerShell에서 설치 및 실행하려면 아래 명령을 사용합니다.
 
@@ -17,7 +18,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 ```
 
-설치 시 `-CpuOnly`를 지정하면 CPU 의존성만 설치합니다. 앱은 프레임과 음성의 GPU 호환성을 독립적으로 검사합니다. GPU를 사용할 수 있으면 PP-DocLayout_plus-L과 Whisper `large-v3-turbo`를 사용합니다. CPU 경로는 화면 휴리스틱과 Whisper `base` INT8을 사용하며, 음성 장치를 사용할 수 없어도 화면으로 질문할 수 있습니다.
+기본 실행은 **CLUE Full**입니다. 창을 먼저 열고 필요 모델을 준비하며, NVIDIA GPU에서 PP-DocLayout_plus-L과 Whisper Large-v3-turbo를 실행합니다. 임베딩과 SSIM은 CPU를 사용합니다. GPU나 오디오 장치 준비에 실패하면 원인을 표시하고 해당 수집 시작을 막습니다. 사용 가능한 장치는 앱과 실행 진단에서 확인할 수 있습니다. 검증 환경과 요구사항은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md)를 참고하세요.
+
+평가 시에는 앱 상단의 모드 메뉴에서 **Recent-window**를 선택합니다. 세션별 응답 시간, 토큰·비용, 프레임 저장량과 선택한 맥락은 분석기에서 확인할 수 있습니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
 
 설치 옵션과 환경 진단은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md), 실행 모드와 환경변수는 [통합 실행 안내](docs/integration-runtime.md), 전체 시연 순서는 [멘토링 시연 진행서](docs/mentoring-demo.md)에 정리되어 있습니다.
 
@@ -28,6 +31,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 - **질의응답** — 질문 유형에 따라 제출 시각까지의 화면·전사·대화 이력을 선택하고, OpenAI Responses API로 답변을 스트리밍합니다. 수집을 일시정지·재개하거나 진행 중인 답변을 취소할 수 있습니다.
 
 PySide6 앱이 공통 세션 ID·시계·이벤트 큐를 준비합니다. 프레임과 음성 모듈은 관측과 전사를 이벤트 큐로 전달하고, 맥락 관리 모듈이 SQLite 쓰기를 전담합니다. 질문과 답변 이벤트는 앱과 맥락 관리 모듈 사이에서 직접 오갑니다. [전체 데이터 흐름](interface_spec/README.md)
+
+앱 상단에서 `CLUE Full`과 `Recent-window`를 선택합니다. `CLUE_EVALUATION_MODE`는 앱을 열 때의 초기 선택을 지정하며 기본값은 `full`입니다. 창이 뜨면 선택한 모드에 필요한 모델을 백그라운드에서 준비합니다. [평가 실행 및 결과 추출 가이드](docs/recent-window-evaluation.md)
 
 ## 세션 분석기
 

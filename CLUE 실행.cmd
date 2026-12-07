@@ -13,7 +13,7 @@ if not exist "scripts\run-demo.ps1" goto :missing_files
 
 set "CLUE_PYTHON=.venv312\Scripts\python.exe"
 if not exist "%CLUE_PYTHON%" goto :setup
-"%CLUE_PYTHON%" -c "import sys; from desktop_app.runtime import CPU_WHISPER, local_whisper_model; from rag.embeddings import default_embedding_is_ready; local_whisper_model(CPU_WHISPER); sys.exit(0 if default_embedding_is_ready() else 1)" >nul 2>&1
+"%CLUE_PYTHON%" -c "import sys; from desktop_app.runtime import service_installation_ready; sys.exit(0 if service_installation_ready() else 1)" >nul 2>&1
 if "%errorlevel%"=="0" goto :launch
 
 :setup

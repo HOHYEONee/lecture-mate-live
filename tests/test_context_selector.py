@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
 
@@ -178,6 +179,14 @@ class SelectorTests(LectureFixture):
         request, sel = self.pick("캐시 메모리가 뭐야?", same_snapshot=True)
         self.assertEqual([s.frame_id for s in sel.snapshots], ["q1_sub"])
         self.assertEqual(len(sel.recent_frames), 8)
+
+    def test_full_selects_each_available_snapshot_independently(self) -> None:
+        request = question("강의 내용을 설명해 줘.")
+        for field, expected in (("input_frame", "q1_sub"), ("submit_frame", "q1_in")):
+            with self.subTest(missing=field):
+                partial = replace(request, **{field: None})
+                selection = select(partial, QuestionType.GENERAL, self.store, self.rag)
+                self.assertEqual([frame.frame_id for frame in selection.snapshots], [expected])
 
     def test_past_without_rag_falls_back_to_general(self) -> None:
         request, sel = self.pick("아까 설명한 스택 프레임이 뭐였지?", rag=None)

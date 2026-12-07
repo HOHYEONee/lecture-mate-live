@@ -202,9 +202,7 @@ class AnswerFlowTests(QATestBase):
         record = store.answer_records()[0]
         self.assertEqual(record.status, AnswerStatus.COMPLETED)
         self.assertEqual((record.model, record.strategy), ("fake-llm", "full"))
-        usage = self.service.last_usage
-        assert usage is not None
-        self.assertEqual((record.input_tokens, record.output_tokens), (usage.input_tokens, usage.output_tokens))
+        self.assertEqual((record.input_tokens, record.output_tokens), (None, None))
         self.assertEqual(store.count("frame_history"), 2)
         self.assertEqual(self.errors, [])
 

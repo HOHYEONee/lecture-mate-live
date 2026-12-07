@@ -104,6 +104,9 @@ class PlusLClassifier:
             raise
         self._rules = LayoutRules()
 
+    def close(self) -> None:
+        self._detector.release_gpu()
+
     def warm_up(self, width: int, height: int) -> None:
         self.classify(np.zeros((height, width, 3), dtype=np.uint8))
 

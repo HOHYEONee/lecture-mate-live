@@ -13,7 +13,7 @@ End If
 On Error Resume Next
 shell.CurrentDirectory = root
 If Err.Number <> 0 Then Fail "The project working directory could not be set."
-shell.Run Chr(34) & interpreter & Chr(34) & " -m desktop_app.main", 1, False
+shell.Run Chr(34) & interpreter & Chr(34) & " -m desktop_app.main --service", 1, False
 If Err.Number <> 0 Then Fail "The Python interpreter could not be started."
 On Error GoTo 0
 

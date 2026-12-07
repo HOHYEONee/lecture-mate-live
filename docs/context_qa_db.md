@@ -30,19 +30,20 @@ erDiagram
 저장된 이미지 1장당 1행. 정기 캡처 중 `reused`는 행을 만들지 않고 질문 스냅샷은 항상 새 행.
 
 - 기본 키: (session_id, frame_id)
-- 인덱스: 없음
+- 인덱스: `idx_frames_source_time` (session_id, source, first_timestamp_ms)
 
 | 열 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `session_id` **PK** | TEXT | 아니오 |  | 세션 ID |
 | `frame_id` **PK** | TEXT | 아니오 |  | 이미지 식별자 |
 | `image_path` | TEXT | 아니오 |  | `frames/...` 세션 폴더 기준 상대 경로 |
-| `frame_type` | TEXT | 아니오 |  | `Text` / `Visual` / `Unknown` |
+| `frame_type` | TEXT | 아니오 |  | `Text` / `Visual` / `Unknown` 또는 분류를 수행하지 않은 `Unclassified` |
 | `source` | TEXT | 아니오 |  | `periodic` / `question_start` / `question_submit` |
-| `decision` | TEXT | 아니오 |  | `new_group` / `new_representative` / `question_snapshot` |
-| `group_id` | TEXT | 예 |  | 유사 화면 묶음. 질문 스냅샷은 NULL |
+| `decision` | TEXT | 아니오 |  | `new_group` / `new_representative` / `question_snapshot` / `periodic_save` |
+| `group_id` | TEXT | 예 |  | 유사 화면 묶음. 질문 스냅샷과 Baseline 정기 캡처는 NULL |
 | `first_capture_seq` | INTEGER | 아니오 |  | 이 이미지를 처음 관측한 캡처 번호 |
 | `first_timestamp_ms` | INTEGER | 아니오 |  | 처음 관측 시각(세션 시계 ms) |
+| `first_timestamp_ns` | INTEGER | 예 |  | Baseline 정기 캡처의 세션 시계 ns (자동 추가 열) |
 
 ### `frame_history`
 
@@ -75,6 +76,7 @@ erDiagram
 | `start_ms` | INTEGER | 아니오 |  | 발화 시작 시각 |
 | `end_ms` | INTEGER | 아니오 |  | 발화 끝 시각. 질문 시점 컷오프 기준 |
 | `text` | TEXT | 아니오 |  | 전사 본문 |
+| `source_audio_end_ms` | INTEGER | 예 |  | 확정 전사에 사용된 원본 오디오 끝 시각. 구형 데이터는 NULL (자동 추가 열) |
 
 ### `questions`
 
@@ -119,6 +121,7 @@ erDiagram
 | `strategy` | TEXT | 예 |  | 맥락 선택 전략(`full` 등, 평가 시 A~D) (자동 추가 열) |
 | `rag_search_ms` | INTEGER | 예 |  | 과거 검색에 걸린 시간. 검색하지 않은 질문은 NULL (자동 추가 열) |
 | `retries` | INTEGER | 아니오 | 0 | 첫 조각 전 일시 오류로 다시 요청한 횟수 (자동 추가 열) |
+| `evaluation` | TEXT | 예 |  | 컨텍스트 출처, 모델 설정, API 시도별 usage와 확인 가능한 비용, 오류 메시지 JSON (자동 추가 열) |
 
 ### `text_chunks`
 
@@ -150,6 +153,19 @@ RAG가 만든 검색 청크 1개당 1행.
 | `embedding_model` | TEXT | 아니오 |  | 임베딩 모델 이름. 다르면 복원하지 않음 |
 | `dim` | INTEGER | 아니오 |  | 벡터 차원 |
 | `vector` | BLOB | 아니오 |  | float64 배열 바이트 |
+
+### `session_evaluation`
+
+세션 시작 시 고정한 평가 전략과 실행 설정.
+
+- 기본 키: (session_id)
+- 인덱스: 없음
+
+| 열 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `session_id` **PK** | TEXT | 아니오 |  | 세션 ID |
+| `strategy` | TEXT | 아니오 |  | 세션 평가 전략 |
+| `settings` | TEXT | 아니오 |  | 수집·모델·맥락 선택 실행 설정 JSON |
 
 ## 중복 방지 규칙
 

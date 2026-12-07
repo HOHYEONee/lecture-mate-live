@@ -91,16 +91,17 @@ def write_report(data: dict, session: Path, output_root: Path) -> Path:
     (output / "session_analysis.json").write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     exports = {
         "frame_analysis.csv": (data["history"], "capture_seq timestamp_ms frame_id group_id source decision"),
-        "frame_metadata.csv": (data["frames"], "frame_id first_timestamp_ms first_capture_seq group_id source decision frame_type image_path file_bytes image_missing"),
-        "transcript_analysis.csv": (data["transcripts"], "segment_id start_ms end_ms duration_ms text observed_frame_id observation_ms observation_decision"),
+        "frame_metadata.csv": (data["frames"], "frame_id first_timestamp_ms first_timestamp_ns first_capture_seq group_id source decision frame_type image_path file_bytes image_missing"),
+        "transcript_analysis.csv": (data["transcripts"], "segment_id start_ms end_ms source_audio_end_ms duration_ms text observed_frame_id observation_ms observation_decision"),
         "transcript_gaps.csv": (data["gaps"], "start_ms end_ms duration_ms"),
         "rag_chunks.csv": (data["chunks"], "chunk_id start_ms end_ms duration_ms text segment_ids embedding_exists embedding_model dim"),
-        "question_context.csv": (data["questions"], "order question_id text question_type input_started_ms submitted_ms input_capture_seq submit_capture_seq context_tag used_frame_ids used_segment_ids related_previous_ids rag_performed rag_search_ms answer status"),
-        "response_analysis.csv": (data["questions"], "question_id question_type submitted_ms answer_recorded status first_response_latency_ms elapsed_ms rag_search_ms input_tokens output_tokens model strategy retries error_code"),
+        "question_context.csv": (data["questions"], "order question_id text question_type input_started_ms submitted_ms submitted_ns input_capture_seq submit_capture_seq context_tag image_count used_frame_ids used_frames used_segment_ids used_transcripts transcript_start_ms transcript_end_ms used_qa_ids related_previous_ids rag_performed rag_search_ms answer status"),
+        "response_analysis.csv": (data["questions"], "question_id question_type submitted_ms answer_recorded status first_response_latency_ms elapsed_ms rag_search_ms input_tokens output_tokens model strategy llm retries attempts api_cost_usd pricing_source pricing_date error_code error_message"),
     }
     for filename, (rows, fields) in exports.items():
-        tagged = [{"synthetic": data["summary"]["synthetic"], "data_origin": data["summary"]["data_origin"], **row} for row in rows]
-        write_csv(output / filename, tagged, ["synthetic", "data_origin", *fields.split()])
+        tagged = [{"synthetic": data["summary"]["synthetic"], "data_origin": data["summary"]["data_origin"],
+                   "session_id": data["summary"]["session_id"], **row} for row in rows]
+        write_csv(output / filename, tagged, ["synthetic", "data_origin", "session_id", *fields.split()])
     write_csv(output / "frame_summary.csv", [{k: v for k, v in data["summary"].items() if k in {"synthetic", "data_origin"} or k.startswith(("periodic", "snapshot", "storage", "capture", "image", "jpeg", "reused", "new_", "classification"))}])
     (output / "transcripts.txt").write_text(data["summary"]["data_origin"] + "\n\n" + "\n".join(
         f"[{stamp(s['start_ms'])} → {stamp(s['end_ms'])}] {s['text'] or ''}" for s in data["transcripts"]), encoding="utf-8-sig")

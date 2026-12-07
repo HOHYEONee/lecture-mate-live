@@ -42,6 +42,18 @@ def transient(after: int = 0) -> LLMError:
 
 
 class EnvTests(unittest.TestCase):
+    def test_default_model_is_used_in_responses_request(self) -> None:
+        create = mock.Mock(side_effect=lambda **kwargs: iter((SimpleNamespace(type="response.completed"),)))
+        sdk = SimpleNamespace(responses=SimpleNamespace(create=create))
+        request = LLMRequest("instructions", (TextPart("question"),))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(OpenAIClient.configured_settings()["model"], "gpt-6.2-sol")
+            list(OpenAIClient(client=sdk).stream(request))
+            self.assertEqual(create.call_args.kwargs["model"], "gpt-6.2-sol")
+        with mock.patch.dict(os.environ, {"CLUE_MODEL": "gpt-6.1-sol"}):
+            list(OpenAIClient(client=sdk).stream(request))
+            self.assertEqual(create.call_args.kwargs["model"], "gpt-6.1-sol")
+
     def test_service_reads_env_defaults(self) -> None:
         with mock.patch.dict(os.environ, {"CLUE_MAX_FRAMES": "3", "CLUE_RECENT_WINDOW_MS": "120000"}):
             service = ContextQAService(llm=FakeLLM())
@@ -58,7 +70,7 @@ class EnvTests(unittest.TestCase):
 
         def create(**kwargs):
             responses.kwargs = kwargs
-            return iter(())
+            return iter((SimpleNamespace(type="response.completed"),))
 
         fake = SimpleNamespace(responses=SimpleNamespace(create=create))
         env = {"CLUE_IMAGE_DETAIL": "low", "CLUE_MAX_OUTPUT_TOKENS": "800"}

@@ -42,7 +42,7 @@ _TYPE_PRIORITY = {FrameType.VISUAL: 0, FrameType.UNKNOWN: 1, FrameType.TEXT: 2}
 
 @dataclass(frozen=True, slots=True)
 class ContextSelection:
-    question_type: QuestionType
+    question_type: QuestionType | None
     snapshots: tuple[FrameRecord, ...]
     past_frames: tuple[StoredFrame, ...]
     recent_frames: tuple[StoredFrame, ...]
