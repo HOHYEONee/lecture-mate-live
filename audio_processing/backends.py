@@ -16,6 +16,7 @@
 # WasapiLoopbackSource.read | timeout: 0.05초 (새 블록 대기 시간), SAMPLE_RATE: 16000Hz (Whisper 입력 규격)
 
 from math import gcd
+import logging
 from pathlib import Path
 from queue import Empty, Full, Queue
 import sys
@@ -25,7 +26,7 @@ from time import monotonic
 import numpy as np
 
 from .chunks import AudioBlock, SAMPLE_RATE, SpeechSpan, SpeechWord
-from .runtime import prepare_cuda_libraries
+from .runtime import default_render_endpoint_id, prepare_cuda_libraries
 
 # [설정] DEFAULT_MODEL: "large-v3-turbo" (기본 음성 인식 모델)
 DEFAULT_MODEL = "large-v3-turbo"
@@ -112,12 +113,19 @@ class FasterWhisperTranscriber:
                 if self.device != "auto" or device != "cuda":
                     raise
                 self.fallback_reason = str(exc)
+                logging.getLogger(__name__).warning("Whisper loading failed on CUDA; retrying on CPU")
                 # [같은 파일] FasterWhisperTranscriber.prepare → FasterWhisperTranscriber._notice: 모델 실행 상태 알림.
                 self._notice("GPU를 사용할 수 없어 같은 모델을 CPU로 실행합니다. 전사가 느릴 수 있습니다.")
                 # [같은 파일] FasterWhisperTranscriber.prepare → FasterWhisperTranscriber._load: 선택한 장치에서 모델 불러오기.
                 self._load("cpu")
             # [같은 파일] FasterWhisperTranscriber.prepare → FasterWhisperTranscriber._notice: 모델 실행 상태 알림.
+            logging.getLogger(__name__).info("Whisper ready device=%s precision=%s", self.actual_device, self.actual_compute_type)
             self._notice(f"인식 준비 완료: {self.model_name} · {'GPU' if self.actual_device == 'cuda' else 'CPU'}")
+
+    def close(self) -> None:
+        self._model = None
+        self.actual_device = self.actual_compute_type = None
+        self.reset_context()
 
     # [내부 / 외부(WhisperModel.transcribe)] 음성을 인식해 텍스트와 단어별 상대 시간을 SpeechSpan으로 반환한다.
     def _decode(self, samples):
@@ -154,6 +162,7 @@ class FasterWhisperTranscriber:
             if self.device != "auto" or self.actual_device != "cuda":
                 raise
             self.fallback_reason = str(exc)
+            logging.getLogger(__name__).warning("Whisper inference failed on CUDA; retrying on CPU")
             self._model = None
             # [같은 파일] FasterWhisperTranscriber.transcribe → FasterWhisperTranscriber._notice: 모델 실행 상태 알림.
             self._notice("GPU 전사 실행에 실패해 같은 오디오를 CPU로 다시 처리합니다.")
@@ -177,6 +186,7 @@ class WasapiLoopbackSource:
         self._overflow = None
         self._running = False
         self._stream_lock = Lock()
+        self._preopened_endpoint = None
 
     # [외부 호출 / 외부(PyAudio.get_loopback_device_info_generator)] 앱이 선택할 시스템 출력 장치 목록을 반환한다.
     @staticmethod
@@ -188,6 +198,36 @@ class WasapiLoopbackSource:
             return tuple(dict(d) for d in audio.get_loopback_device_info_generator())
 
     # [내부 / 외부(PyAudio.open)] 선택한 장치가 루프백인지 확인하고 콜백 수집 스트림을 준비한다.
+    @staticmethod
+    def prepare_runtime() -> None:
+        # WASAPI commonly runs at 48 kHz. Import the resampler before recording.
+        from scipy.signal import resample_poly
+
+    def preopen_default(self) -> None:
+        endpoint = default_render_endpoint_id()
+        self.prepare("default")
+        try:
+            if default_render_endpoint_id() != endpoint:
+                raise OSError("The default audio output changed while opening the stream")
+        except OSError:
+            self.close()
+            raise
+        self._preopened_endpoint = endpoint
+
+    def start_preopened(self, device_id, clock) -> bool:
+        endpoint = self._preopened_endpoint
+        self._preopened_endpoint = None
+        if device_id != "default" or endpoint is None:
+            return False
+        try:
+            if default_render_endpoint_id() != endpoint:
+                return False
+            self.start(clock)
+        except OSError:
+            logging.getLogger(__name__).warning("Preopened WASAPI stream unavailable; reopening", exc_info=True)
+            return False
+        return True
+
     def prepare(self, device_id):
         if sys.platform != "win32":
             raise RuntimeError("WASAPI loopback requires Windows")
@@ -203,7 +243,7 @@ class WasapiLoopbackSource:
             self.rate = int(info["defaultSampleRate"])
             self.channels = int(info["maxInputChannels"])
             if self.rate != SAMPLE_RATE:
-                from scipy.signal import resample_poly  # warm import before capture
+                self.prepare_runtime()
             self.device = dict(info)
             self._failure = None
             self._overflow = None
@@ -284,6 +324,7 @@ class WasapiLoopbackSource:
 
     # [내부 / 외부(stream.close, PyAudio.terminate)] 스트림 중지 실패 여부와 관계없이 장치 자원을 정리한다.
     def close(self):
+        self._preopened_endpoint = None
         try:
             # [같은 파일] WasapiLoopbackSource.close → WasapiLoopbackSource.stop: 장치의 새 오디오 수집 중단.
             self.stop()

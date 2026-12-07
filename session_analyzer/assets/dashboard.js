@@ -2,6 +2,7 @@
 (() => {
   const D = JSON.parse(document.getElementById("session-data").textContent);
   const S = D.summary;
+  const baseline = S.evaluation_strategy === "recent_window";
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "미기록").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const n = (x, digits = 0) => x == null ? "—" : Number(x).toLocaleString("ko-KR", {maximumFractionDigits: digits});
@@ -18,8 +19,8 @@
   const T = new Map(D.transcripts.map((t) => [t.segment_id, t]));
   const Q = new Map(D.questions.map((q) => [q.question_id, q]));
   const H = D.history.filter((h) => h.source === "periodic" && h.timestamp_ms != null);
-  const colors = {new_group:"#416fe0",new_representative:"#8b63ce",reused:"#b6c5e1",Text:"#416fe0",Visual:"#8b63ce",Unknown:"#c4cddc"};
-  const sourceLabel = {periodic:"정기 대표 프레임",question_start:"질문 시작 스냅샷",question_submit:"질문 제출 스냅샷"};
+  const colors = {periodic_save:"#416fe0",new_group:"#416fe0",new_representative:"#8b63ce",reused:"#b6c5e1",Text:"#416fe0",Visual:"#8b63ce",Unknown:"#c4cddc"};
+  const sourceLabel = {periodic:baseline?"정기 캡처 프레임":"정기 대표 프레임",question_start:"질문 시작 스냅샷",question_submit:"질문 제출 스냅샷"};
   const statusLabel = {completed:"정상 완료",cancelled:"취소",failed:"실패",unanswered:"답변 미기록",unknown:"상태 미기록"};
   const selectedTime = D.questions.find((q) => q.submitted_ms != null)?.submitted_ms ?? S.observed_range.start_ms ?? 0;
   const state = {tab:"",done:new Set(),time:selectedTime,gallery:"all",group:D.groups[0]?.group_id,audio:D.transcripts[0]?.segment_id,question:D.questions[0]?.question_id};
@@ -121,11 +122,16 @@
       <div class="divider"></div><h3>주변 질문 <small>±30초</small></h3>${questions.length?questions.map((q)=>`<button class="question-card" data-question="${esc(q.question_id)}"><div class="q-head">${clock(q.submitted_ms)} ${badge(q.question_type||"유형 미기록")}</div><div class="q-text">${esc(q.text)}</div>${status(q)}</button>`).join(""):empty("주변 질문 기록이 없습니다.")}`;
   }
   function renderOverview(){
+    const frameMetrics=S.periodic_retained!=null?retentionMetrics():
+      metric("정기 프레임 관측",n(S.periodic_observations),"회","frame_history · periodic")+
+      metric("저장된 정기 대표 프레임",n(S.periodic_frames),"장",`질문 스냅샷 ${n((S.snapshot_start??0)+(S.snapshot_submit??0))}장 별도`)+
+      metric("정기 프레임 저장 감소율",n(S.storage_reduction_pct,1),"%","질문 스냅샷 제외",true);
     $("overview").innerHTML=heading("하나의 시간축, 연결된 강의 맥락","화면 관측부터 질문 응답까지, 세션에 남은 기록을 함께 살펴봅니다.","01")+
-      `<div class="metrics">${metric("정기 프레임 관측",n(S.periodic_observations),"회","frame_history · periodic")}${metric("저장된 정기 대표 프레임",n(S.periodic_frames),"장",`질문 스냅샷 ${n((S.snapshot_start??0)+(S.snapshot_submit??0))}장 별도`)}${metric("정기 프레임 저장 감소율",n(S.storage_reduction_pct,1),"%","질문 스냅샷 제외",true)}${metric("전사된 발화",n(S.transcript_count),"개",`RAG 청크 ${n(S.chunk_count)}개`)}${metric("질문 / 정상 완료",`${n(S.question_count)} / ${n(S.statuses.completed??0)}`,"","완료·취소·실패 분리 집계")}${metric("전체 응답 중앙값",n(S.completed_total_ms.median==null?null:S.completed_total_ms.median/1000,2),"초",`첫 텍스트 ${seconds(S.completed_first_ms.median)} · 정상 완료만`)}</div>`+
+      `<div class="metrics">${frameMetrics}${metric("전사된 발화",n(S.transcript_count),"개",`RAG 청크 ${n(S.chunk_count)}개`)}${metric("질문 / 정상 완료",`${n(S.question_count)} / ${n(S.statuses.completed??0)}`,"","완료·취소·실패 분리 집계")}${metric("전체 응답 중앙값",n(S.completed_total_ms.median==null?null:S.completed_total_ms.median/1000,2),"초",`첫 텍스트 ${seconds(S.completed_first_ms.median)} · 정상 완료만`)}</div>`+
       panel("통합 세션 타임라인",`<div class="legend"><span>대표 프레임</span><span style="--dot:#44a38e">음성 전사</span><span style="--dot:#9676d6">RAG 청크</span><span style="--dot:#d09a41">질문 시작 / 제출</span></div><div id="overview-timeline"></div>`,"공통 세션 시계 · 일시정지 제외")+
       `<div class="grid2"><div class="panel"><div class="panel-head"><h3>화면과 설명의 연결</h3><small>frame_history 기준</small></div><div id="overview-frame"></div></div><div class="panel" id="overview-nearby"></div></div>`+
-      panel("기록의 범위",kv([["관측 데이터 범위",`${clock(S.observed_range.start_ms)} ~ ${clock(S.observed_range.end_ms)}`],["정확한 실행 시작 / 종료","미기록"],["기록된 LLM 모델",S.models.join(", ")||"미기록"],["데이터 진단",`${D.warnings.length}건`]])+notice("관측 범위는 전체 실행 시간이 아닙니다. 분류 분포는 정확도가 아니며, SSIM 점수·전사 지연·답변 정답률·API 비용은 추가 근거 없이 산출하지 않습니다."));
+      panel("기록의 범위",kv([["평가 전략",esc(S.evaluation_strategy)],["관측 데이터 범위",`${clock(S.observed_range.start_ms)} ~ ${clock(S.observed_range.end_ms)}`],["기록된 LLM 모델",esc(S.models.join(", ")||"미기록")],["데이터 진단",`${D.warnings.length}건`]])+
+        (S.runtime_settings? `<details><summary>실행 설정</summary><pre>${esc(JSON.stringify(S.runtime_settings,null,2))}</pre></details>` : ""));
     timeline("overview-timeline",overviewDetail);overviewDetail(state.time);
   }
   function renderGallery(){
@@ -142,7 +148,25 @@
     const events=[...g.changes.map((x)=>({...x,start_ms:x.timestamp_ms,end_ms:null})),...g.reuse_intervals.map((x)=>({...x,decision:"reused"}))].sort((a,b)=>(a.start_ms??0)-(b.start_ms??0));
     paged("group-events",events,(rows)=>table(["관측 / 시작","다음 관측","판정","대표 프레임"],rows.map((r)=>row([clock(r.start_ms,true),r.decision==="reused"?clock(r.end_ms,true):"—",esc(r.decision),`<span class="mono">${esc(r.frame_id)}</span>`]))),25);
   }
+  function retentionMetrics(){
+    return metric("누적 일반 캡처",n(S.periodic_captured_total),"장")+
+      metric("삭제된 일반 프레임",n(S.periodic_evicted_total),"장","오래된 순서대로 삭제")+
+      metric("현재 일반 프레임",n(S.periodic_retained),"장",bytes(S.periodic_retained_bytes))+
+      metric("실제 JPEG 저장 용량",bytes(S.jpeg_bytes),"",`질문 근거 ${n(S.jpeg_question_evidence_count)}장 · ${bytes(S.jpeg_question_evidence_bytes)} 포함`);
+  }
   function renderFrames(){
+    if(baseline){
+      const fifo=S.periodic_retained!=null;
+      const metrics=fifo?retentionMetrics():
+        metric("정기 관측",n(S.periodic_observations),"회")+
+        metric("저장된 정기 프레임",n(S.periodic_frames),"장")+
+        metric("JPEG 저장 용량",bytes(S.jpeg_bytes));
+      $("frames").innerHTML=heading("Recent-window 정기 캡처","보관 중인 프레임과 실제 저장 용량을 확인합니다.","02")+
+        `<div class="metrics">${metrics}</div>`+
+        panel(fifo?"보존 프레임과 질문 근거":"정기 캡처 이미지",'<div class="filters" id="gallery-filters"></div><div id="frame-gallery"></div>');
+      renderGallery();
+      return;
+    }
     $("frames").innerHTML=heading("반복되는 화면은 재사용하고, 변화는 보존합니다","P: 직전 관측 · C: 현재 화면 · R: 현재 그룹의 대표 화면", "02")+
       `<div class="metrics">${metric("정기 관측",n(S.periodic_observations),"회")}${metric("대표 저장",n(S.periodic_frames),"장")}${metric("재사용",n(S.reused_observations),"회")}${metric("새 그룹 / 그룹 내 새 대표",`${n(S.new_groups)} / ${n(S.new_representatives)}`,"")}${metric("질문 시작 / 제출 스냅샷",`${n(S.snapshot_start)} / ${n(S.snapshot_submit)}`,"장")}${metric("JPEG 저장 용량",bytes(S.jpeg_bytes),"",`${n(S.jpeg_count)}파일 · 누락 ${n(S.missing_images)}개`)}</div>`+
       `<div class="grid2 grid-equal">${panel("P/C/R 판정",`<div class="step-flow"><div class="step"><strong>P ↔ C</strong>새 그룹 여부<br>기본 임계값 ${esc(D.defaults.pc_threshold)}</div><div class="arrow">→</div><div class="step"><strong>R ↔ C</strong>대표 변경 여부<br>기본 임계값 ${esc(D.defaults.rc_threshold)}</div><div class="arrow">→</div><div class="step"><strong>기존 대표</strong>유사 화면 재사용<br>reused</div></div>`+notice("현재 코드 기본값입니다. 세션 실행 임계값과 개별 P/C·R/C SSIM 점수는 DB에 미기록입니다."))}${panel("정기 대표 프레임 분류 분포",bars(Object.entries(S.classification).map(([label,value])=>({label,value})),(v)=>`${n(v)}장`)+notice("질문 스냅샷은 분류를 거치지 않는 Unknown이므로 이 분포에서 제외합니다. 정답 레이블이 없어 분류 정확도는 산출할 수 없습니다."))}</div>`+
@@ -180,18 +204,20 @@
     const q=Q.get(state.question),host=$("question-detail");
     if(!q){host.innerHTML=empty("질문 기록이 없습니다. RAG 청크와 다른 모듈은 계속 탐색할 수 있습니다.");return;}
     const frameIds=q.used_frame_ids,segments=q.used_segment_ids;
-    host.innerHTML=panel(`질문 ${String(q.order).padStart(2,"0")} · ${q.question_type||"유형 미기록"}`,`<div class="context-title"><div class="lead">${esc(q.text)}</div>${badge(statusLabel[q.status]||q.status,q.status==="completed"?"green":"")}</div><span class="mono">${esc(q.question_id)}</span>${kv([["입력 시작",clock(q.input_started_ms,true)],["질문 제출",clock(q.submitted_ms,true)],["대화 주제",q.context_tag==null?"미기록":`#${q.context_tag}`],["RAG 검색",q.rag_performed?`${n(q.rag_search_ms)}ms · 수행 시간 기록`:"미기록 / 미수행 여부 확인 불가"]])}${["failed","cancelled"].includes(q.status)?notice("현재 저장 코드는 실패·취소 시 사용 맥락 ID를 빈 배열로 기록합니다. 빈 배열만으로 실제 요청에 맥락이 없었다고 판단할 수 없습니다.",true):""}`)+
-      panel("실제 사용된 이미지 맥락",`<div class="content-note">answers.used_frame_ids 순서를 유지합니다. 질문 시작·제출 스냅샷을 정기 대표 화면과 구분합니다.</div><div id="used-images"></div><details><summary>같은 시점 이전의 선택되지 않은 이미지 비교</summary><div id="unused-images"></div></details>`)+
-      panel("실제 사용된 음성 맥락",`<div class="content-note">answers.used_segment_ids의 저장 순서입니다. 최근/과거 구분은 코드 기본 최근 범위(${seconds(D.defaults.recent_window_ms)})에 따른 추정이며 실제 선택 역할은 미기록입니다.</div><div id="used-segments"></div>`)+
-      panel("같은 대화 주제의 이전 질의응답",notice("context_tag가 같은 정상 완료 이전 질문을 연결합니다. 실제 LLM에 전달된 이전 질의응답 ID·순서는 DB에 미기록입니다.")+`<div id="related-questions"></div>`)+
-      panel("최종 답변과 응답 성능",`<div class="answer">${textBlock(q.answer,800)}</div>${kv([["첫 텍스트 응답",seconds(q.first_response_latency_ms)],["전체 처리",seconds(q.elapsed_ms)],["입력 / 출력 토큰",`${n(q.input_tokens)} / ${n(q.output_tokens)}`],["사용 모델",q.model||"미기록"],["맥락 선택 전략",q.strategy||"미기록"],["재시도",n(q.retries)],["오류 코드",q.error_code||"미기록"]])}`);
+    const titleType=baseline?"Recent-window":q.question_type||"유형 미기록";
+    const ragStatus=q.rag_performed?`${n(q.rag_search_ms)}ms`:q.rag_performed===false?"미수행":"미기록";
+    host.innerHTML=panel(`질문 ${String(q.order).padStart(2,"0")} · ${titleType}`,`<div class="context-title"><div class="lead">${esc(q.text)}</div>${badge(statusLabel[q.status]||q.status,q.status==="completed"?"green":"")}</div><span class="mono">${esc(q.question_id)}</span>${kv([["입력 시작",clock(q.input_started_ms,true)],["질문 제출",clock(q.submitted_ms,true)],["RAG 검색",ragStatus]])}`)+
+      panel("사용 이미지",`<div id="used-images"></div><details><summary>제출 시각 이전의 선택되지 않은 이미지</summary><div id="unused-images"></div></details>`)+
+      panel("사용 전사",`<div id="used-segments"></div>`)+
+      panel(q.used_qa_ids===null?"같은 대화 주제의 이전 질의응답":"전달한 이전 질의응답",`<div id="related-questions"></div>`)+
+      panel("답변과 응답 성능",`<div class="answer">${textBlock(q.answer,800)}</div>${kv([["첫 텍스트 응답",seconds(q.first_response_latency_ms)],["전체 처리",seconds(q.elapsed_ms)],["입력 / 출력 토큰",`${n(q.input_tokens)} / ${n(q.output_tokens)}`],["API 비용 (USD)",n(q.api_cost_usd,10)],["사용 모델",esc(q.model)],["Reasoning effort",esc(q.llm?.reasoning_effort)],["맥락 선택 전략",esc(q.strategy)],["재시도",n(q.retries)],["오류",esc(q.error_message||q.error_code)]])}`);
     if(frameIds===null)$("used-images").innerHTML=empty("사용 이미지 ID 기록이 없거나 손상되었습니다.");
     else paged("used-images",frameIds,(ids,offset)=>ids.length?`<div class="gallery compact">${ids.map((id,i)=>{const f=F.get(id),delta=f?.first_timestamp_ms!=null&&q.submitted_ms!=null?q.submitted_ms-f.first_timestamp_ms:null;return frameCard(f,`전달 순서 ${offset+i+1} · ${sourceLabel[f?.source]||id}`,`· 제출까지 ${seconds(delta)}`);}).join("")}</div>`:empty("사용 이미지 목록이 비어 있습니다."),6);
     const selected=new Set(frameIds||[]),unused=D.frames.filter((f)=>!selected.has(f.frame_id)&&q.submitted_ms!=null&&f.first_timestamp_ms!=null&&f.first_timestamp_ms<=q.submitted_ms);
     paged("unused-images",unused,(rows)=>rows.length?`<div class="gallery compact">${rows.map((f)=>frameCard(f,"선택되지 않은 저장 이미지")).join("")}</div>`:empty(),6);
     if(segments===null)$("used-segments").innerHTML=empty("사용 전사 ID 기록이 없거나 손상되었습니다.");
-    else paged("used-segments",segments,(ids,offset)=>ids.length?table(["전달 순서 / ID","발화 범위","제출까지 시간 차","범위 추정","전사"],ids.map((id,i)=>{const s=T.get(id),delta=s?.end_ms!=null&&q.submitted_ms!=null?q.submitted_ms-s.end_ms:null,recent=delta!=null&&D.defaults.recent_window_ms!=null?delta>=0&&delta<D.defaults.recent_window_ms:null;return `<tr>${td(`${offset+i+1}<br><span class="mono">${esc(id)}</span>`)}${td(s?`${clock(s.start_ms)}<br>${clock(s.end_ms)}`:"참조 누락")}${td(seconds(delta))}${td(recent===null?"미기록":recent?"최근 범위 · 추정":"최근 범위 밖 · 추정")}${td(s?textBlock(s.text,300):"전사 메타데이터 없음","wrap")}</tr>`;})):empty("사용 전사 목록이 비어 있습니다."),20);
-    paged("related-questions",q.related_previous_ids,(ids)=>ids.length?ids.map((id)=>{const p=Q.get(id);return `<details class="related"><summary>${clock(p.submitted_ms)} · ${esc(p.text)}</summary><p>${esc(p.answer)}</p><span class="mono">${esc(id)}</span><button data-question="${esc(id)}">이 질문 상세</button></details>`;}).join(""):empty("같은 주제의 정상 완료 이전 질문이 없습니다."),6);
+    else paged("used-segments",segments,(ids,offset)=>ids.length?table(["전달 순서 / ID","발화 범위","제출까지 시간 차","전사"],ids.map((id,i)=>{const s=T.get(id),delta=s?.end_ms!=null&&q.submitted_ms!=null?q.submitted_ms-s.end_ms:null;return `<tr>${td(`${offset+i+1}<br><span class="mono">${esc(id)}</span>`)}${td(s?`${clock(s.start_ms)}<br>${clock(s.end_ms)}`:"참조 누락")}${td(seconds(delta))}${td(s?textBlock(s.text,300):"전사 메타데이터 없음","wrap")}</tr>`;})):empty("사용 전사 목록이 비어 있습니다."),20);
+    paged("related-questions",q.used_qa_ids??q.related_previous_ids,(ids)=>ids.length?ids.map((id)=>{const p=Q.get(id);return p?`<details class="related"><summary>${clock(p.submitted_ms)} · ${esc(p.text)}</summary><p>${esc(p.answer)}</p><span class="mono">${esc(id)}</span><button data-question="${esc(id)}">이 질문 상세</button></details>`:`<p>${esc(id)} · 참조 누락</p>`;}).join(""):empty("이전 질의응답 기록이 없습니다."),6);
   }
   function filterQuestions(){
     const type=$("question-type").value,term=$("question-search").value.toLocaleLowerCase();
@@ -245,7 +271,7 @@
   $("close-image").onclick=()=>$("image-dialog").close();
   $("export-toggle").onclick=()=>{$("export-panel").hidden=!$("export-panel").hidden;};
   $("diagnostic-toggle").onclick=()=>{$("diagnostics").hidden=!$("diagnostics").hidden;};
-  $("session-id").textContent=S.session_id;$("origin").textContent=S.synthetic?"합성 데이터 · 실제 측정 아님":"세션 기록";$("origin").classList.toggle("synthetic",S.synthetic);
+  $("session-id").textContent=S.session_id;$("origin").textContent=S.synthetic?"합성 데이터 · 실제 측정 아님":S.evaluation_strategy||"세션 기록";$("origin").classList.toggle("synthetic",S.synthetic);
   $("range-caption").textContent=`관측 ${clock(S.observed_range.start_ms)} — ${clock(S.observed_range.end_ms)} · 실행 시간과 구분`;
   $("export-panel").innerHTML=[["summary.json","세션 요약 JSON"],["session_analysis.json","전체 분석 JSON"],["frame_summary.csv","프레임 요약 CSV"],["frame_analysis.csv","프레임 관측 CSV"],["frame_metadata.csv","이미지 메타데이터 CSV"],["transcript_analysis.csv","전사 CSV"],["transcripts.txt","전사 TXT"],["transcript_gaps.csv","전사 공백 CSV"],["rag_chunks.csv","RAG 청크 CSV"],["question_context.csv","질문 맥락 CSV"],["response_analysis.csv","응답 성능 CSV"]].map(([file,label])=>`<a download href="${file}">${label} ↓</a>`).join("");
   $("diagnostics").innerHTML=`<h3>데이터 진단 · ${D.warnings.length}건</h3>${D.warnings.length?`<ul class="diagnostic-list">${D.warnings.map((w)=>`<li>${esc(w)}</li>`).join("")}</ul>`:notice("누락된 테이블·열·이미지·ID 참조가 발견되지 않았습니다.")}<details><summary>확인한 스키마</summary>${Object.entries(D.schema).map(([table,cols])=>`<p class="mono">${esc(table)}: ${esc(cols.join(", ")||"테이블 없음")}</p>`).join("")}</details>`;

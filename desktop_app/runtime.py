@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import logging
@@ -113,48 +114,100 @@ def run_probe(kind: str, model: Path | None = None) -> dict:
     return {"ok": False, "reason": f"검사 프로세스 종료 코드 {result.returncode}{suffix}"}
 
 
+def require_nvidia_gpu() -> None:
+    if not nvidia_gpus():
+        raise RuntimeError("호환되는 NVIDIA GPU를 찾지 못했습니다. CUDA 12.9를 지원하는 NVIDIA 드라이버를 설치한 뒤 다시 실행하세요.")
+
+
 class AutoFrameClassifier:
-    """Select once per frame session and keep the selected classifier consistent."""
+    """Select a compatible classifier and keep it ready across sessions."""
 
     def __init__(self, notice, *, require_gpu: bool = False) -> None:
         self._notice = notice
         self._require_gpu = require_gpu
         self._classifier = None
+        self._executor: ThreadPoolExecutor | None = None
+        self.runtime_settings: dict = {}
 
-    def warm_up(self, width: int, height: int) -> None:
+    def prepare(self) -> None:
+        if self._classifier is not None:
+            return
+
         from frame_processing.classification import PlusLClassifier
-        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
         self._notice("프레임 GPU 호환성을 확인하는 중입니다.")
         probe = run_probe("frame")
-        reason = probe.get("reason")
         if probe["ok"]:
             try:
-                classifier = PlusLClassifier(f"gpu:{probe['index']}")
-                classifier.warm_up(width, height)
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clue-paddle")
+                self._classifier = self._call(PlusLClassifier, f"gpu:{probe['index']}")
+            except Exception as exc:
+                self.close()
+                if self._require_gpu:
+                    raise
+                self._fallback(str(exc))
+            else:
+                self.runtime_settings = {
+                    "device": f"gpu:{probe['index']}", "name": probe['name'],
+                    "cuda": probe.get("cuda"), "model": "PP-DocLayout_plus-L",
+                }
+                self._notice(f"프레임 GPU · {probe['name']} · PP-DocLayout_plus-L")
+        elif self._require_gpu:
+            raise RuntimeError(f"GPU 프레임 분류 초기화 실패: {probe.get('reason')}")
+        else:
+            self._fallback(probe.get("reason"))
+
+    def _fallback(self, reason: str | None) -> None:
+        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
+
+        log.warning("Frame GPU unavailable: %s", reason)
+        self._classifier = LayoutHeuristicClassifier()
+        self.runtime_settings = {"device": "cpu"}
+        self._notice(f"프레임 CPU 호환 모드 · {reason}")
+
+    def warm_up(self, width: int, height: int) -> None:
+        self.prepare()
+        warm_up = getattr(self._classifier, "warm_up", None)
+        if callable(warm_up):
+            try:
+                self._call(warm_up, width, height)
             except Exception as exc:
                 if self._require_gpu:
                     raise
-                reason = str(exc)
-            else:
-                self._classifier = classifier
-                self._notice(f"프레임 GPU · {probe['name']} · PP-DocLayout_plus-L")
-                return
-        if self._require_gpu:
-            raise RuntimeError(f"GPU 프레임 분류 초기화 실패: {reason}")
-        log.warning("Frame GPU unavailable: %s", reason)
-        self._classifier = LayoutHeuristicClassifier()
-        self._notice(f"프레임 CPU 호환 모드 · {reason}")
+                self.close()
+                self._fallback(str(exc))
 
     def classify(self, bgr):
-        return self._classifier.classify(bgr)
+        return self._call(self._classifier.classify, bgr)
+
+    def _call(self, function, *args):
+        if self._executor is None:
+            return function(*args)
+        return self._executor.submit(function, *args).result()
+
+    def _release_classifier(self) -> None:
+        classifier, self._classifier = self._classifier, None
+        close = getattr(classifier, "close", None)
+        if close is not None:
+            close()
+
+    def close(self) -> None:
+        try:
+            self._call(self._release_classifier)
+        finally:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
 
 
-def automatic_audio_options(gpu_model: str, notice):
+def automatic_audio_options(gpu_model: str, notice, *, allow_cpu: bool = True):
     from audio_processing import AudioProcessor
     from audio_processing.backends import FasterWhisperTranscriber
 
-    for kind, model_name in (("asr-gpu", gpu_model), ("asr-cpu", CPU_WHISPER)):
+    choices = [("asr-gpu", gpu_model)]
+    if allow_cpu:
+        choices.append(("asr-cpu", CPU_WHISPER))
+    for kind, model_name in choices:
         try:
             model = local_whisper_model(model_name)
         except FileNotFoundError as exc:
@@ -163,6 +216,8 @@ def automatic_audio_options(gpu_model: str, notice):
             notice(f"음성 {model_name} 실행 환경을 확인하는 중입니다.")
             probe = run_probe(kind, model)
         if not probe["ok"]:
+            if not allow_cpu:
+                raise RuntimeError(f"Whisper GPU 초기화 실패: {probe['reason']}. NVIDIA 드라이버와 모델 설치를 확인하세요.")
             log.warning("%s unavailable: %s", kind, probe["reason"])
             notice(f"음성 {'GPU' if kind == 'asr-gpu' else 'CPU'} 사용 제한 · {probe['reason']}")
             continue
@@ -170,7 +225,53 @@ def automatic_audio_options(gpu_model: str, notice):
         yield AudioProcessor(transcriber=FasterWhisperTranscriber(
             str(model), device=device, device_index=probe.get("index", 0),
             compute_type=probe["compute_type"], local_files_only=True, project_cuda_only=True,
-        )), f"음성 {'GPU' if device == 'cuda' else 'CPU'} · {model_name} · {probe['compute_type']}"
+        )), f"음성 {'GPU ' + str(probe.get('index', 0)) if device == 'cuda' else 'CPU'} · {model_name} · {probe['compute_type']}"
+
+
+def missing_service_packages() -> list[str]:
+    from importlib.metadata import PackageNotFoundError, requires, version
+    from importlib.util import find_spec
+
+    # Check import availability without starting Qt, CUDA or any inference libraries.
+    modules = (
+        "PySide6", "markdown_it", "dotenv", "mss", "cv2", "numpy", "scipy",
+        "paddle", "paddleocr", "paddlex", "av", "faster_whisper", "ctranslate2",
+        "pyaudiowpatch", "kiwipiepy", "kiwipiepy_model", "openai", "torch",
+        "sentence_transformers", "transformers", "huggingface_hub",
+    )
+    missing = [module for module in modules if find_spec(module) is None]
+    try:
+        paddle_requirements = requires("paddlepaddle-gpu") or []
+    except PackageNotFoundError:
+        return [*missing, "paddlepaddle-gpu"]
+    if "nvidia-cudnn-cu12==9.9.0.52" not in paddle_requirements:
+        return [*missing, "paddlepaddle-gpu (cu129)"]
+    for requirement in paddle_requirements:
+        if requirement.startswith("nvidia-"):
+            package, _, expected = requirement.partition("==")
+            try:
+                installed = version(package)
+            except PackageNotFoundError:
+                installed = None
+            if installed != expected:
+                missing.append(requirement)
+    return missing
+
+
+def missing_service_models() -> list[str]:
+    from frame_processing.classification import DEFAULT_MODEL_DIR, MODEL_FILES
+    from rag.embeddings import default_embedding_is_ready
+
+    missing = []
+    try:
+        local_whisper_model(GPU_WHISPER)
+    except FileNotFoundError:
+        missing.append(f"Whisper {GPU_WHISPER}")
+    missing.extend(str(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES
+                   if not has_model_file(DEFAULT_MODEL_DIR / name))
+    if not default_embedding_is_ready():
+        missing.append("MiniLM")
+    return missing
 
 
 def diagnostics() -> dict:

@@ -4,6 +4,9 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
+
+import numpy as np
 from queue import Queue
 from unittest.mock import patch
 
@@ -12,7 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from audio_processing import AudioProcessor
-from audio_processing.backends import FasterWhisperTranscriber
+from audio_processing.backends import FasterWhisperTranscriber, WasapiLoopbackSource
 from audio_processing.chunks import AudioBlock, SpeechSpan
 from context_qa import ContextQAService, FakeEmbedder, FakeLLM, create_context_qa
 from core import SessionManager
@@ -150,6 +153,7 @@ class ModuleIntegrationTests(unittest.TestCase):
             self.assertIsInstance(event, TranscriptSegment)
             self.assertEqual(event.session_id, "session")
             self.assertEqual(event.text, "offline lecture transcript")
+            self.assertEqual(event.source_audio_end_ms, 50)
         finally:
             audio.stop()
         self.assertFalse(errors)
@@ -186,6 +190,110 @@ class ModuleIntegrationTests(unittest.TestCase):
             finally:
                 processor.stop()
                 manager.finish_session(session.session_id)
+
+    def test_wasapi_preopened_stream_starts_only_for_the_same_default_endpoint(self) -> None:
+        source = WasapiLoopbackSource()
+        clock = object()
+        with (
+            patch("audio_processing.backends.default_render_endpoint_id", side_effect=["a", "a", "b", "b", "b", "b"]),
+            patch.object(source, "prepare") as prepare,
+            patch.object(source, "start") as start,
+        ):
+            source.preopen_default()
+            start.assert_not_called()
+            self.assertFalse(source.start_preopened("default", clock))
+            start.assert_not_called()
+            source.preopen_default()
+            self.assertTrue(source.start_preopened("default", clock))
+            start.assert_called_once_with(clock)
+            self.assertEqual(prepare.call_count, 2)
+
+    def test_wasapi_start_reopens_a_preopened_stream_that_failed_to_start(self) -> None:
+        source = WasapiLoopbackSource()
+        processor = AudioProcessor(source=source, transcriber=FasterWhisperTranscriber(device="cpu"))
+        clock = object()
+        with (
+            patch("audio_processing.backends.default_render_endpoint_id", return_value="a"),
+            patch.object(source, "prepare") as prepare,
+            patch.object(source, "start", side_effect=[OSError("invalidated"), None]) as start,
+            patch.object(processor, "prepare_model"),
+            patch.object(processor, "_launch_capture"),
+            patch("audio_processing.processor.Thread"),
+        ):
+            source.preopen_default()
+            processor.start("session", clock, Queue(), self.fail)
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(start.call_count, 2)
+            self.assertTrue(all(call.args == (clock,) for call in start.call_args_list))
+
+    def test_whisper_auto_retries_same_samples_on_cpu_after_cuda_inference_failure(self) -> None:
+        from audio_processing.backends import FasterWhisperTranscriber
+
+        transcriber = FasterWhisperTranscriber(device="auto")
+        transcriber.actual_device = "cuda"
+        transcriber._model = object()
+        samples = np.zeros(16000, dtype=np.float32)
+
+        def load(device):
+            transcriber._model = object()
+            transcriber.actual_device = device
+
+        with patch.object(transcriber, "_load", side_effect=load) as reload_model:
+            with patch.object(transcriber, "_decode", side_effect=[RuntimeError("CUDA"), ()]) as decode:
+                self.assertEqual(transcriber.transcribe(samples), ())
+        reload_model.assert_called_once_with("cpu")
+        self.assertEqual(len(decode.call_args_list), 2)
+        self.assertTrue(all(call.args[0] is samples for call in decode.call_args_list))
+        self.assertEqual(transcriber.actual_device, "cpu")
+
+    def test_frame_model_retries_transient_init_but_latches_gpu_fault(self) -> None:
+        from frame_processing.classification import UnrecoverableClassificationError
+
+        attempts = []
+
+        def factory():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise FileNotFoundError("model unavailable")
+            raise UnrecoverableClassificationError("device-side assert")
+
+        processor = FrameProcessor(classifier_factory=factory)
+        with self.assertRaises(FileNotFoundError):
+            processor.prepare_model()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "Restart the application"):
+                processor.prepare_model()
+        self.assertEqual(len(attempts), 2)
+
+    def test_frame_model_reused_across_sessions_and_warmed_for_new_size(self) -> None:
+        calls = []
+
+        class Classifier:
+            def __init__(self):
+                calls.append("load")
+
+            def warm_up(self, width, height):
+                calls.append((width, height))
+
+            def classify(self, _image):
+                return FrameType.UNKNOWN
+
+        processor = FrameProcessor(backend=SyntheticCapture(), classifier_factory=Classifier)
+        processor.prepare_model()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = SessionManager(temp_dir)
+            for width in (640, 640, 800):
+                session = manager.start_session()
+                processor.set_region(CaptureRegion(0, 0, width, 360))
+                processor.start(session.session_id, str(session.session_dir),
+                                session.clock, session.output_queue, self.fail)
+                try:
+                    record = session.output_queue.get(timeout=3)
+                    self.assertEqual(record.session_id, session.session_id)
+                finally:
+                    processor.stop()
+                    manager.finish_session(session.session_id)
+        self.assertEqual(calls, ["load", (640, 360), (800, 360)])
 
     def test_hybrid_rag_indexes_and_retrieves_transcript_with_cpu_test_embedder(self) -> None:
         index = HybridRAGIndex(embedder=FakeEmbedder(), chunk_chars=300, max_chunk_ms=1000)

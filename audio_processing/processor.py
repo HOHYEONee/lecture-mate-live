@@ -8,12 +8,16 @@
 # AudioProcessor.pause | join timeout: 5초 (수집 워커 종료 확인 대기)
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from queue import Full, Queue
+import logging
+from time import perf_counter
 from threading import Event, RLock, Thread
 
 from interface_spec.contracts import ModuleError, ModuleName
 from .backends import FasterWhisperTranscriber, WasapiLoopbackSource
-from .chunks import Chunker, TranscriptAssembler
+from .chunks import SAMPLE_RATE, Chunker, TranscriptAssembler
 
 _END_CAPTURE = object()
 
@@ -42,6 +46,7 @@ class AudioProcessor:
         # [설정] device_id: "default" (기본 WASAPI 출력 사용; set_device로 변경).
         self._device_id = "default"
         self._state = "idle"
+        self._model_ready = False
         self._lock = RLock()
         self._halt = Event()
         self._capture_thread = self._worker = None
@@ -52,6 +57,20 @@ class AudioProcessor:
         self.start_failure_stage = None
 
 
+    @property
+    def capture_settings(self):
+        return {
+            "enabled": True, "backend": type(self._source).__name__, "device_id": self._device_id,
+            "transcriber": type(self._transcriber).__name__,
+            "model": getattr(self._transcriber, "model_name", None),
+            "device": getattr(self._transcriber, "actual_device", None),
+            "device_index": getattr(self._transcriber, "device_index", None),
+            "compute_type": getattr(self._transcriber, "actual_compute_type", None),
+            "language": getattr(self._transcriber, "language", None),
+            "sample_rate": SAMPLE_RATE, "period_s": self._period,
+            "overlap_s": self._overlap, "boundary_holdback_ms": self._boundary_holdback_ms,
+        }
+
     # [외부 호출] 앱에서 받은 출력 장치 ID를 저장하며 실행 중에는 변경을 막는다.
     def set_device(self, device_id: str) -> None:
         with self._lock:
@@ -59,7 +78,64 @@ class AudioProcessor:
                 raise RuntimeError("change audio device only while idle")
             self._device_id = str(device_id)
 
-    # [외부 호출] 세션·공통 시계·큐·오류 콜백을 받아 모델·장치를 준비하고 수집·전사 워커를 시작한다.
+    def prepare_model(self) -> None:
+        with self._lock:
+            if self._state != "idle":
+                raise RuntimeError("stop the audio session before preparing its model")
+            if self._model_ready:
+                return
+            if isinstance(self._source, WasapiLoopbackSource):
+                if isinstance(self._transcriber, FasterWhisperTranscriber) and self._transcriber.device == "cpu":
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="clue-audio-runtime") as pool:
+                        runtime = pool.submit(self._prepare_runtime)
+                        self._prepare_transcriber()
+                        runtime.result()
+                else:
+                    self._prepare_transcriber()
+                    self._prepare_runtime()
+            else:
+                self._prepare_transcriber()
+            self._model_ready = True
+
+    def _prepare_transcriber(self) -> None:
+        started = perf_counter()
+        self._transcriber.prepare()
+        logging.getLogger(__name__).info("audio model_prepare_ms=%.1f", (perf_counter() - started) * 1000)
+
+    def _prepare_runtime(self) -> None:
+        started = perf_counter()
+        self._source.prepare_runtime()
+        logging.getLogger(__name__).info("audio runtime_prepare_ms=%.1f", (perf_counter() - started) * 1000)
+
+    def preopen_device(self) -> None:
+        with self._lock:
+            if self._state != "idle" or self._device_id != "default" or not isinstance(self._source, WasapiLoopbackSource):
+                return
+            started = perf_counter()
+            try:
+                self._source.preopen_default()
+            except Exception:
+                logging.getLogger(__name__).warning("WASAPI preopen failed; will retry at recording start", exc_info=True)
+            else:
+                logging.getLogger(__name__).info("audio device_preopen_ms=%.1f", (perf_counter() - started) * 1000)
+
+    def close_preopened_device(self) -> None:
+        with self._lock:
+            if self._state == "idle":
+                self._source.close()
+
+    def release_model(self) -> None:
+        with self._lock:
+            if self._state != "idle":
+                raise RuntimeError("stop the audio session before releasing its model")
+            try:
+                self._source.close()
+            finally:
+                close = getattr(self._transcriber, "close", None)
+                if close is not None:
+                    close()
+                self._model_ready = False
+
     def start(self, session_id, clock, output_queue, on_error) -> None:
         with self._lock:
             if self._state != "idle":
@@ -76,18 +152,29 @@ class AudioProcessor:
             # [다른 파일] processor.AudioProcessor.start → chunks.TranscriptAssembler(): TranscriptAssembler 객체·설정 준비.
             self._assembler = TranscriptAssembler(session_id, holdback_ms=self._boundary_holdback_ms)
             self._context_text = ""
+            self._first_transcript = True
             stage = "model"
             try:
                 if hasattr(self._transcriber, "reset_context"):
                     # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.reset_context: 이전 전사 문맥 초기화.
                     self._transcriber.reset_context()
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.FasterWhisperTranscriber.prepare: 음성 인식 모델 준비.
-                self._transcriber.prepare()
+                self.prepare_model()
                 stage = "capture"
+                started = perf_counter()
                 # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.WasapiLoopbackSource.prepare: 루프백 장치·스트림 준비.
-                self._source.prepare(self._device_id)
-                # [다른 파일 / 기본 구현] processor.AudioProcessor.start → backends.WasapiLoopbackSource.start: 공통 시계로 장치 수집 시작.
-                self._source.start(clock)
+                reused = isinstance(self._source, WasapiLoopbackSource) and self._source.start_preopened(
+                    self._device_id, clock
+                )
+                if reused:
+                    logging.getLogger(__name__).info("audio device_reuse_ms=%.1f", (perf_counter() - started) * 1000)
+                else:
+                    self._source.prepare(self._device_id)
+                    logging.getLogger(__name__).info("audio device_prepare_ms=%.1f", (perf_counter() - started) * 1000)
+                    self._source.start(clock)
+                self._capture_started_at = perf_counter()
+                logging.getLogger(__name__).info("audio session=%s capture_started_perf_s=%.6f",
+                                                 session_id, self._capture_started_at)
             except Exception as exc:
                 self.start_failure_stage = stage
                 # [같은 파일] AudioProcessor.start → AudioProcessor._report: 오류 기록 및 앱에 통보.
@@ -169,13 +256,20 @@ class AudioProcessor:
                 self._enqueue(chunk)
             self._jobs.put(_END_CAPTURE)
     # [내부 → 외부(output_queue.put)] 확정 전사를 공통 큐로 전달하고 최근 200자를 다음 인식 문맥으로 반영한다.
-    def _deliver(self, events):
+    def _deliver(self, events, source_end_ms=None):
         for event in events:
+            event = replace(event, source_audio_end_ms=source_end_ms)
             if self.undelivered_events:
                 self.undelivered_events.append(event)
             else:
                 try:
                     self._output.put(event, timeout=self._delivery_timeout)
+                    if self._first_transcript:
+                        logging.getLogger(__name__).info(
+                            "audio session=%s capture_to_first_transcript_ms=%.1f", self._session_id,
+                            (perf_counter() - self._capture_started_at) * 1000
+                        )
+                        self._first_transcript = False
                 except Full:
                     self.undelivered_events.append(event)
                     # [같은 파일] AudioProcessor._deliver → AudioProcessor._report: 오류 기록 및 앱에 통보.
@@ -189,18 +283,20 @@ class AudioProcessor:
 
     # [내부] 대기 청크를 전사하고 중복·경계를 정리해 전달하며 실패한 오디오는 보관한다.
     def _transcribe(self):
+        source_end_ms = None
         while True:
             chunk = self._jobs.get()
             try:
                 if chunk is None:
                     # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
                     # [다른 파일] processor.AudioProcessor._transcribe → chunks.TranscriptAssembler.flush: 마지막 보류 단어 확정.
-                    self._deliver(self._assembler.flush())
+                    self._deliver(self._assembler.flush(), source_end_ms)
                     return
                 if chunk is _END_CAPTURE:
                     # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
                     # [다른 파일] processor.AudioProcessor._transcribe → chunks.TranscriptAssembler.flush: 마지막 보류 단어 확정.
-                    self._deliver(self._assembler.flush())
+                    self._deliver(self._assembler.flush(), source_end_ms)
+                    source_end_ms = None
                     continue
                 try:
                     # [다른 파일 / 기본 구현] processor.AudioProcessor._transcribe → backends.FasterWhisperTranscriber.transcribe: 오디오 청크를 전사.
@@ -214,7 +310,10 @@ class AudioProcessor:
                     self._halt.set()
                     continue
                 # [같은 파일] AudioProcessor._transcribe → AudioProcessor._deliver: 확정 전사를 외부 큐로 전달.
-                self._deliver(events)
+                # Round up to keep a chunk crossing the send boundary out of evaluation.
+                duration_ms = (len(chunk.samples) * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+                source_end_ms = chunk.start_ms + duration_ms
+                self._deliver(events, source_end_ms)
             finally:
                 self._jobs.task_done()
 

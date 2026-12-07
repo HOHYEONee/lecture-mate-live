@@ -41,6 +41,19 @@ def array_ids(value, warnings, label):
         return None
 
 
+def object_json(value, warnings, label):
+    if value is None:
+        return {}
+    try:
+        obj = json.loads(value)
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, TypeError):
+        pass
+    warnings.append(f"{label}: 평가 설정 또는 지표 JSON 손상")
+    return {}
+
+
 def redact(value):
     """Mask common credentials/contact details in exported text, never read .env."""
     if isinstance(value, str):
@@ -70,13 +83,23 @@ def image_file(folder: Path, relative) -> Path | None:
 def analyze(raw: dict) -> dict:
     t = raw["tables"]
     warnings = list(raw["warnings"])
-    frames = sorted(t["frames"], key=lambda r: (number(r["first_timestamp_ms"]) or 0, number(r["first_capture_seq"]) or 0))
+    periodic = [r for r in t["frames"] if r["source"] == "periodic"]
+    retention = next(iter(t.get("recent_window_storage", ())), None)
+    evidence = {row["frame_id"]: row for row in t.get("question_frames", ())}
+    frame_map = {row["frame_id"]: row for row in t["frames"]}
+    frame_map.update(evidence)  # Prefer the immutable evidence copy if the capture was used in Q&A.
+    frames = sorted(frame_map.values(), key=lambda r: (
+        number(r["first_timestamp_ms"]) or 0, number(r["first_capture_seq"]) or 0))
     history = sorted(t["frame_history"], key=lambda r: (number(r["timestamp_ms"]) or 0, number(r["capture_seq"]) or 0))
     transcripts = sorted(t["transcripts"], key=lambda r: (number(r["start_ms"]) or 0, str(r["segment_id"])))
     chunks = sorted(t["text_chunks"], key=lambda r: (number(r["start_ms"]) or 0, str(r["chunk_id"])))
-    frame_map = {r["frame_id"]: r for r in frames}
     segment_map = {r["segment_id"]: r for r in transcripts}
-    periodic = [r for r in frames if r["source"] == "periodic"]
+    evaluation = next(iter(t.get("session_evaluation", [])), {})
+    strategy = evaluation.get("strategy")
+    runtime_settings = object_json(evaluation.get("settings"), warnings, "세션")
+    for frame in periodic:
+        if frame["frame_type"] == "Unclassified":
+            frame["frame_type"] = None
     observations = [r for r in history if r["source"] == "periodic"]
     timed = [r for r in observations if number(r["timestamp_ms"]) is not None]
     times = [r["timestamp_ms"] for r in timed]
@@ -84,7 +107,11 @@ def analyze(raw: dict) -> dict:
     asset_paths, jpeg_paths = set(), set()
     for frame in frames:
         path = image_file(raw["folder"], frame["image_path"])
-        frame["file_bytes"] = path.stat().st_size if path else None
+        try:
+            frame["file_bytes"] = path.stat().st_size if path else None
+        except FileNotFoundError:
+            path = None
+            frame["file_bytes"] = None
         frame["image_missing"] = path is None
         frame["asset"] = None
         if path:
@@ -98,8 +125,17 @@ def analyze(raw: dict) -> dict:
             path = candidate.resolve()
             if path.is_relative_to(raw["folder"]) and path.is_file() and path.suffix.lower() in {".jpg", ".jpeg"}:
                 jpeg_paths.add(path)
-    assets = sum(path.stat().st_size for path in asset_paths)
-    jpeg_bytes = sum(path.stat().st_size for path in jpeg_paths)
+    def existing_bytes(paths):
+        total = 0
+        for path in paths:
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                continue
+        return total
+
+    assets = existing_bytes(asset_paths)
+    jpeg_bytes = existing_bytes(jpeg_paths)
     jpeg_count = len(jpeg_paths)
     missing_images = sum(r["image_missing"] for r in frames)
     if missing_images:
@@ -157,18 +193,34 @@ def analyze(raw: dict) -> dict:
     settings = code_defaults()
     for index, q in enumerate(questions, 1):
         a = answers.get(q["question_id"])
+        measured = object_json(a.get("evaluation") if a else None, warnings, f"질문 {q['question_id']}")
         q["order"] = index
         q["answer_recorded"] = a is not None
+        for field in ("input_capture_seq", "submit_capture_seq"):
+            if q.get(field) == -1:
+                q[field] = None
         for field in CARRY:
             q[field] = a.get(field) if a else None
+        for field in EVALUATION_FIELDS:
+            q[field] = measured.get(field)
         q["status"] = (a["status"] or "unknown") if a else "unanswered"
         for key, lookup in (("used_frame_ids", frame_map), ("used_segment_ids", segment_map)):
             q[key] = array_ids(a[key], warnings, f"질문 {q['question_id']} {key}") if a else None
             missing = [uid for uid in (q[key] or []) if uid not in lookup]
             if missing:
                 warnings.append(f"질문 {q['question_id']}: {key} 참조 {len(missing)}개 누락")
-        q["rag_performed"] = True if q["rag_search_ms"] is not None else None
-        # NULL is not proof of 'not searched': older schemas and interrupted work exist.
+        q["used_frames"] = [
+            {"frame_id": uid, "timestamp_ms": frame_map[uid]["first_timestamp_ms"],
+             "timestamp_ns": frame_map[uid].get("first_timestamp_ns")}
+            for uid in (q["used_frame_ids"] or []) if uid in frame_map
+        ] if q["used_frame_ids"] is not None else None
+        q["used_transcripts"] = [
+            {"segment_id": uid, "start_ms": segment_map[uid]["start_ms"], "end_ms": segment_map[uid]["end_ms"]}
+            for uid in (q["used_segment_ids"] or []) if uid in segment_map
+        ] if q["used_segment_ids"] is not None else None
+        q["rag_performed"] = True if q["rag_search_ms"] is not None else (
+            False if (q["strategy"] or strategy) == "recent_window" else None
+        )
         q["related_previous_ids"] = [p["question_id"] for p in questions[:index - 1]
             if q["context_tag"] is not None and p.get("context_tag") == q["context_tag"]
             and p.get("status") == "completed" and number(p.get("submitted_ms")) is not None
@@ -179,9 +231,12 @@ def analyze(raw: dict) -> dict:
         + [{"start": r.get("timestamp_ms")} for r in history]
         + [{"start": r.get("start_ms"), "end": r.get("end_ms")} for r in transcripts + chunks]
         + [{"start": r.get("input_started_ms"), "end": r.get("submitted_ms")} for r in questions])
+    if retention:
+        overall_rows.append({"start": retention["first_timestamp_ms"], "end": retention["last_timestamp_ms"]})
     available_periodic = "source" in raw["schema"]["frames"]
     available_history = "source" in raw["schema"]["frame_history"]
-    reduction = (1 - len(periodic) / len(observations)) * 100 if available_periodic and available_history and observations else None
+    reduction = ((1 - len(periodic) / len(observations)) * 100
+                 if retention is None and available_periodic and available_history and observations else None)
     if reduction is not None and not 0 <= reduction <= 100:
         warnings.append("정기 대표 프레임 수가 관측 수보다 많습니다. 저장 감소율 산출 불가")
         reduction = None
@@ -192,12 +247,19 @@ def analyze(raw: dict) -> dict:
             synthetic = json.loads(marker.read_text(encoding="utf-8")).get("synthetic") is True
         except (ValueError, OSError):
             warnings.append("합성 데이터 표식 파일 손상")
+    data_origin = "사용자 제공 세션 기록 · 실측 여부 별도 확인"
+    if synthetic:
+        data_origin = "합성 데이터 · 실제 측정 아님"
+    elif isinstance(runtime_settings.get("llm"), dict) and runtime_settings["llm"].get("provider") == "FakeLLM":
+        data_origin = "Fake LLM 세션 · 응답 시간·사용량은 실제 API 평가에 사용하지 않음"
     summary = {
         "session_id": raw["session_id"], "synthetic": synthetic,
-        "data_origin": "합성 데이터 · 실제 측정 아님" if synthetic else "사용자 제공 세션 기록 · 실측 여부 별도 확인",
+        "evaluation_strategy": strategy,
+        "runtime_settings": runtime_settings or None,
+        "data_origin": data_origin,
         "observed_range": time_range(overall_rows, "start", "end"),
         "range_basis": "관측된 데이터 범위 · 세션 실행 시간/시작/종료는 미기록 · 일시정지 제외 세션 공통 시계",
-        "periodic_observations": len(observations) if available_history else None,
+        "periodic_observations": retention["captured"] if retention else len(observations) if available_history else None,
         "periodic_frames": len(periodic) if available_periodic else None,
         "snapshot_start": sum(r["source"] == "question_start" for r in frames) if available_periodic else None,
         "snapshot_submit": sum(r["source"] == "question_submit" for r in frames) if available_periodic else None,
@@ -207,7 +269,7 @@ def analyze(raw: dict) -> dict:
         "new_representatives": sum(r["decision"] == "new_representative" for r in observations) if available_history else None,
         "storage_reduction_pct": reduction, "capture_interval_ms": stats(intervals),
         "image_bytes": assets, "jpeg_bytes": jpeg_bytes, "jpeg_count": jpeg_count, "missing_images": missing_images,
-        "classification": dict(Counter(r["frame_type"] or "미기록" for r in periodic)),
+        "classification": {} if strategy == "recent_window" else dict(Counter(r["frame_type"] or "미기록" for r in periodic)),
         "transcript_count": len(transcripts) if raw["schema"]["transcripts"] else None,
         "transcript_range": time_range(transcripts, "start_ms", "end_ms"),
         "utterance_duration_ms": stats(r["duration_ms"] for r in transcripts),
@@ -221,6 +283,13 @@ def analyze(raw: dict) -> dict:
             "total_ms": stats(q["elapsed_ms"] for q in completed if (q["question_type"] or "미기록") == kind)}
             for kind in sorted({q["question_type"] or "미기록" for q in completed})},
     }
+    if retention:
+        summary.update(
+            periodic_captured_total=retention["captured"], periodic_evicted_total=retention["evicted"],
+            periodic_retained=retention["retained"], periodic_retained_bytes=retention["retained_bytes"],
+            jpeg_question_evidence_count=len(evidence),
+            jpeg_question_evidence_bytes=sum(row["file_bytes"] or 0 for row in evidence.values()),
+        )
     return {"summary": summary, "defaults": settings, "frames": frames, "history": history,
             "transcripts": transcripts, "chunks": chunks, "questions": questions,
             "groups": list(groups.values()), "gaps": gaps, "schema": raw["schema"],
@@ -229,3 +298,5 @@ def analyze(raw: dict) -> dict:
 
 CARRY = ("answer", "context_tag", "first_response_latency_ms", "elapsed_ms", "error_code",
          "input_tokens", "output_tokens", "model", "strategy", "rag_search_ms", "retries")
+EVALUATION_FIELDS = ("submitted_ns", "llm", "attempts", "api_cost_usd", "pricing_source", "pricing_date", "image_count",
+                     "transcript_start_ms", "transcript_end_ms", "used_qa_ids", "error_message")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -27,6 +28,7 @@ class FunctionWorker(QRunnable):
         try:
             result = self.function()
         except Exception as exc:  # surfaced to the controller on the GUI thread
+            logging.getLogger(__name__).exception("Background operation failed: %s", self.operation_id)
             self.signals.failed.emit(self.operation_id, f"{type(exc).__name__}: {exc}")
         else:
             self.signals.completed.emit(self.operation_id, result)

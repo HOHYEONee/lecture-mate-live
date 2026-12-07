@@ -8,14 +8,22 @@ import tempfile
 from pathlib import Path
 
 COLUMNS = {
-    "frames": "session_id frame_id image_path frame_type source decision group_id first_capture_seq first_timestamp_ms",
+    "frames": "session_id frame_id image_path frame_type source decision group_id first_capture_seq first_timestamp_ms first_timestamp_ns",
     "frame_history": "session_id capture_seq frame_id timestamp_ms source decision group_id",
-    "transcripts": "session_id segment_id start_ms end_ms text",
+    "transcripts": "session_id segment_id start_ms end_ms text source_audio_end_ms",
     "questions": "session_id question_id text input_started_ms submitted_ms input_capture_seq submit_capture_seq question_type",
-    "answers": "session_id question_id answer context_tag used_frame_ids used_segment_ids first_response_latency_ms elapsed_ms status error_code input_tokens output_tokens model strategy rag_search_ms retries",
+    "answers": "session_id question_id answer context_tag used_frame_ids used_segment_ids first_response_latency_ms elapsed_ms status error_code input_tokens output_tokens model strategy rag_search_ms retries evaluation",
     "text_chunks": "session_id chunk_id start_ms end_ms text segment_ids",
     # Do not read, decode, or export embedding vectors.
     "chunk_embeddings": "session_id chunk_id embedding_model dim",
+    "session_evaluation": "session_id strategy settings",
+}
+
+OPTIONAL_COLUMNS = {
+    "question_frames": COLUMNS["frames"],
+    "recent_window_storage": (
+        "session_id captured evicted retained retained_bytes last_capture_seq first_timestamp_ms last_timestamp_ms"
+    ),
 }
 
 
@@ -70,7 +78,8 @@ def read_session(folder: Path, session_id: str | None = None) -> dict:
     tables, schema, warnings = {}, {}, []
     with snapshot(db) as conn:
         available = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, names in COLUMNS.items():
+        optional = {table: names for table, names in OPTIONAL_COLUMNS.items() if table in available}
+        for table, names in (COLUMNS | optional).items():
             wanted = names.split()
             if table not in available:
                 tables[table], schema[table] = [], []

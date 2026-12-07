@@ -1,43 +1,32 @@
 # CLUE 통합 실행
 
-Windows x64에서 [설치 절차](../INSTALL-dependencies-win-py312.md)를 완료한 뒤 실행합니다.
+탐색기에서 **CLUE 실행.vbs**를 열면 설치 상태를 확인한 뒤 CLUE Full을 시작합니다. 설치나 복구가 필요한 경우에만 진행 창이 열립니다. 설치 실패 원인은 `clue-launch.log`에서 확인합니다.
+
+앱은 콘솔 창 없이 `pythonw.exe`로 실행합니다. `clue.log`의 `runtime interpreter`와 `runtime libraries` 항목에서 Python 실행 경로, 콘솔 연결 여부, 대체한 표준 스트림, 설치된 주요 라이브러리 버전을 확인할 수 있습니다. 초기화 오류와 traceback도 같은 로그에 기록됩니다.
+
+도구 모음의 **OpenAI API 키 설정**에서 마스킹된 입력란에 키를 입력합니다. 저장한 키는 다음 API 요청에 반영됩니다. 키가 없거나 인증·권한 오류가 나면 질문창에서 안내와 API 키 설정을 표시합니다. 실패한 질문은 입력란에 남아 다시 전송할 수 있습니다. 캡처와 전사는 계속 사용할 수 있습니다.
+
+관리자는 PowerShell에서 다음 명령으로 실행 환경을 확인할 수 있습니다.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diagnose
 ```
 
-`-Diagnose`는 그래픽카드, NVIDIA 드라이버·VRAM, 설치된 라이브러리, 가중치 유무와 프레임·전사
-워밍업 결과를 보여 줍니다. GUI에서는 수집 시작 시 프레임과 음성을 별개 프로세스에서 먼저
-검사합니다. 검사 종료 코드나 시간 초과도 기록합니다. 여러 CUDA 장치가 보이면 가용 VRAM
-정보를 CUDA 장치 UUID와 대응해 검사 순서를 정합니다.
+진단은 NVIDIA 장치, 드라이버, 전체·가용 VRAM과 모델별 GPU 검사 결과를 보여 줍니다. 여러 CUDA 장치가 있을 때는 장치 UUID와 가용 VRAM을 대응해 검사 순서를 정합니다. [Windows 설치와 요구사항](../INSTALL-dependencies-win-py312.md)
 
-## 실행 옵션
+## 모델 준비와 수집
 
-프로젝트 루트의 `.env` 또는 일시적인 PowerShell 환경변수에 설정합니다.
+| 모드 | 프레임 | 전사 | 검색 |
+| --- | --- | --- | --- |
+| CLUE Full | GPU PP-DocLayout_plus-L 및 CPU P/C/R SSIM | GPU Whisper Large-v3-turbo | CPU MiniLM Hybrid RAG, 설정 시 재정렬 |
+| Recent-window | 1 FPS 캡처와 최대 30개 최근 프레임 | GPU Whisper Large-v3-turbo | 최근 프레임·전사와 대화, 평가용 시간 경계 |
 
-| 이름 | 기본값 | 동작 |
-| --- | --- | --- |
-| `CLUE_FRAME_CLASSIFIER` | `auto` | GPU 워밍업 통과 시 PP-DocLayout_plus-L. 실패 시 원인을 표시하고 CPU 휴리스틱으로 전환. `cpu`·`gpu`로 강제 선택 |
-| `CLUE_FRAME_MODEL_DIR` | `models/PP-DocLayout_plus-L_infer` | GPU 분류 모델 경로 |
-| `CLUE_ENABLE_AUDIO` | `1` | `0`이면 화면 기반 수집·질의응답 |
-| `CLUE_ASR_DEVICE` | `auto` | GPU `large-v3-turbo` 우선. GPU 검사 실패 시 로컬 `base` INT8. `cpu`·`cuda`로 강제 선택 |
-| `CLUE_ASR_MODEL` | 장치에 따라 선택 | GPU 모델 또는 명시 장치용 모델명·로컬 경로 재정의. 자동 CPU 전환은 `base` 사용 |
-| `CLUE_USE_KO_RERANKER` | `0` | 멘토링 기본 구성에서 비활성. 임베딩은 CPU |
-| `OPENAI_API_KEY` | 없음 | 설정 → OpenAI API 키 설정에서 저장합니다. 키가 비어 있으면 첫 질문에서도 입력을 요청합니다. |
-| `CLUE_FAKE_LLM` | `0` | 기본은 실제 GPT 스트리밍. `1`은 개발용 테스트 답변 |
-| `CLUE_MODEL` | `gpt-6.1-sol` | 맥락 모듈의 기본 모델. 사용할 모델을 재정의할 수 있습니다. |
-| `CLUE_REASONING_EFFORT` | 모델 기본값 | 추론 강도를 지정합니다. 맥락 모듈의 시연 권장값은 `medium`입니다. |
+창을 먼저 표시한 뒤 백그라운드에서 모델과 WASAPI 기본 장치 및 리샘플러를 준비합니다. 시작 요청은 현재 선택한 모드가 준비되면 처리합니다. Full 모델의 캡처 크기별 워밍업은 수집 시작 단계에서 실행하고, 그 뒤 세션 시계를 시작합니다. 로그에서 모델별 `preparation_ms`, `frame classifier_warmup_ms`, `request_to_capture_workers_ms` 및 첫 저장 시각을 확인할 수 있습니다.
 
-명시적 GPU 프레임 모드는 워밍업에 실패하면 원인과 함께 시작을 중단합니다. 자동 음성 모드는
-로컬 모델이 없거나, CPU 사전 검사에서 5초 합성 입력 처리에 5초 이상 걸리거나, WASAPI
-출력 장치를 열 수 없으면 이유를 알리고 화면 기반 질의응답을 계속합니다. 실제 전사의 속도는
-발화와 시스템 부하에 따라 달라지며, 수집 중 적체가 감지되면 음성 수집 중단을 알립니다.
+Full 세션을 연달아 실행하면 준비된 모델을 재사용합니다. Recent-window로 전환할 때 Full 전용 분류기와 검색 모델을 해제하고, 공통 Whisper 모델은 재사용합니다. WASAPI 스트림은 세션 종료 후 같은 출력 장치에 다시 사전 연결합니다. 호환 검사나 실제 모델 준비에 실패하면 앱이 원인을 표시하고 수집 시작을 막습니다. 복구 불가능한 GPU 추론 오류가 나면 앱을 재시작해야 합니다.
 
-모델은 설치 폴더의 `models/`와 `.cache/models/embeddings/`에서 읽습니다. 설치를
-다시 실행하면 준비된 모델을 재사용합니다. 로컬 프레임·전사·임베딩 추론은 준비된 모델을
-사용하며, 실제 GPT 질문에는 인터넷 연결이 필요합니다.
+모드 전환은 수집 대기 중에 가능합니다. 각 세션의 모델·장치, 질문과 선택 맥락, 응답 시간, 프레임과 전사는 `sessions/<session_id>/`에 저장됩니다. [평가 데이터와 분석기](recent-window-evaluation.md)
 
-프레임·전사 이벤트는 같은 세션 큐를 거쳐 `sessions/<session_id>/metadata.db`에 저장됩니다.
-대표 이미지는 해당 세션의 `frames/`에 있습니다. 시연 순서와 확인한 환경은
-[멘토링 시연 진행서](mentoring-demo.md)를 참고하세요.
+## 개발 실행
+
+`run-demo.ps1 -Development`와 직접 Python 실행에서는 프로젝트 `.env`의 개발 설정을 적용할 수 있습니다. `CLUE_FRAME_CLASSIFIER=cpu`, `CLUE_ASR_DEVICE=cpu`, `CLUE_ENABLE_AUDIO=0`, `CLUE_FAKE_LLM=1` 및 초기 `CLUE_EVALUATION_MODE`는 개발·점검용입니다. 기본 실행은 Full, 실제 OpenAI Responses API, GPU 분류와 전사를 선택합니다. `CLUE_MODEL`(기본 `gpt-6.2-sol`)과 생성 옵션은 두 평가 모드에서 같은 설정을 사용합니다. `CLUE_USE_KO_RERANKER=1`은 Full의 CPU 재정렬 사전 로딩을 활성화합니다.

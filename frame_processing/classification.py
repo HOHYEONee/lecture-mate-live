@@ -29,6 +29,13 @@ class UnrecoverableClassificationError(RuntimeError):
     """The current GPU session can no longer classify frames."""
 
 
+def _is_unrecoverable_cuda_error(exc: Exception) -> bool:
+    return any(message in str(exc).lower() for message in (
+        "illegal memory access", "device-side assert", "device is lost", "device lost",
+        "cudaerrorillegaladdress", "cudaerrorassert", "cuda error(700)", "cuda error(719)",
+    ))
+
+
 def preload_torch_on_windows() -> None:
     if sys.platform == "win32" and find_spec("torch") is not None:
         try:
@@ -89,8 +96,16 @@ class PaddleLayoutDetector:
 class PlusLClassifier:
     def __init__(self, device: str = "gpu") -> None:
         model_dir = Path(os.environ.get(MODEL_DIR_ENV) or DEFAULT_MODEL_DIR)
-        self._detector = PaddleLayoutDetector(SERVICE_LAYOUT_MODEL, model_dir, device)
+        try:
+            self._detector = PaddleLayoutDetector(SERVICE_LAYOUT_MODEL, model_dir, device)
+        except Exception as exc:
+            if _is_unrecoverable_cuda_error(exc):
+                raise UnrecoverableClassificationError(str(exc)) from exc
+            raise
         self._rules = LayoutRules()
+
+    def close(self) -> None:
+        self._detector.release_gpu()
 
     def warm_up(self, width: int, height: int) -> None:
         self.classify(np.zeros((height, width, 3), dtype=np.uint8))
@@ -99,10 +114,7 @@ class PlusLClassifier:
         try:
             boxes = self._detector.predict(bgr)
         except Exception as exc:
-            if any(message in str(exc).lower() for message in (
-                "illegal memory access", "device-side assert", "device is lost", "device lost",
-                "cudaerrorillegaladdress", "cudaerrorassert", "cuda error(700)", "cuda error(719)",
-            )):
+            if _is_unrecoverable_cuda_error(exc):
                 raise UnrecoverableClassificationError(str(exc)) from exc
             raise
         return layout_prediction(boxes, bgr.shape[1], bgr.shape[0], self._rules)[0]

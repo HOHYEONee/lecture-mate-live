@@ -11,9 +11,12 @@
 | UI 개발·테스트 (`FakeLLM`) | 표준 라이브러리만 |
 | 실제 GPT 답변 | `openai==3.49.0`, 환경변수 `OPENAI_API_KEY` |
 | 과거 질문 검색 (실제 임베딩) | `sentence-transformers` (11/23 확인: 6.3.0, torch 2.15.0). 없으면 키워드 위주 대체 검색으로 동작 |
-| 데모 추천 모델 | `CLUE_MODEL=gpt-6.1-sol`, `CLUE_REASONING_EFFORT=medium` (11/23 비교: 첫 답변 2.6~3.1초, 후속 질문 연결이 `gpt-6-luna`보다 정확) |
-| 모델 변경 (선택) | 환경변수 `CLUE_MODEL` (기본 `gpt-6.1-sol`, 개발용 권장 `gpt-6-luna`), `CLUE_REASONING_EFFORT` (`low`·`medium`·`high`·`xhigh`·`max`, 미설정 시 모델 기본값) |
+| 기본 API 모델 | `gpt-6.2-sol` |
+| 모델 변경 (선택) | 환경변수 `CLUE_MODEL` (개발용 권장 `gpt-6-luna`), `CLUE_REASONING_EFFORT` (`low`·`medium`·`high`·`xhigh`·`max`, 미설정 시 모델 기본값) |
 | 지연·비용 조절 (선택) | `CLUE_IMAGE_DETAIL` (`auto`·`low`·`high`, 기본 `auto`), `CLUE_MAX_FRAMES` (스냅샷 외 이미지 수, 기본 8), `CLUE_RECENT_WINDOW_MS` (최근 전사 범위, 기본 600000), `CLUE_MAX_OUTPUT_TOKENS` (기본 없음), `CLUE_TIMEOUT_S` (API 요청 제한 시간, 기본 60) |
+| 답변 표기 (선택, 기본 꺼짐) | `CLUE_PLAIN_MATH=1` (수식을 LaTeX 대신 Σ·×·ᵀ·² 같은 일반 기호로, 답변 첫 줄 # 제목 금지), `CLUE_TIME_STYLE` (`absolute` 기본: 전사·화면에 수집 시계 mm:ss, 출처는 "강의에서 [mm:ss]경에" / `relative`: 시각 대신 "약 N분 전", 출처는 "강의에서 약 N분 전에" / `collected`: 표기는 mm:ss 그대로, 출처를 "수집 시작 후 [mm:ss]경에"로) |
+
+답변 표기는 Full과 Recent-window에 공통으로 적용되고, 세션 시작 시 값을 고정해 평가 설정에 기록합니다. 전체 요약 규칙과 과거 검색은 Full에 적용합니다.
 
 첫 조각이 오기 전 일시 오류(429, 5xx, 연결·시간 초과)는 1초 뒤 한 번 다시 요청합니다. 재시도 횟수와 과거 검색 시간은 `answers.retries`, `answers.rag_search_ms`에 남고 `show_answers`에서 볼 수 있습니다.
 
@@ -51,7 +54,7 @@ qa.start(
 | `"none"` | 과거 검색 없음 |
 
 - 전사는 저장 후 별도 스레드(`context-qa-rag`)에서 인덱싱합니다. 큐 소비와 UI를 막지 않습니다.
-- 질문은 유형(`current_visual` / `past` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다.
+- 질문은 유형(`current_visual` / `past` / `past_visual` / `dispute_answer` / `dispute_lecture` / `overview` / `general`)에 따라 화면·전사를 골라 보냅니다. "아까", "앞에서" 같은 과거 질문은 RAG로 해당 시점을 찾고 그 전후 전사·화면을 함께 보냅니다. "총정리", "강의 전체 요약"처럼 강의 전체를 묻는 `overview`는 검색 없이 강의 시작부터 질문 시각까지의 전사를 구간별로 보냅니다.
 
 ### 앱 연결 (`desktop_app`)
 
@@ -94,7 +97,7 @@ bridge.module_error.connect(window.on_module_error)
 qa.ask_async(request)    # QuestionRequest, 즉시 반환
 ```
 
-- `QuestionRequest`에는 `capture_now(QUESTION_START)`·`capture_now(QUESTION_SUBMIT)`로 받은 `FrameRecord` 2개를 넣습니다 (명세 6장).
+- `QuestionRequest`에는 질문 시작·제출 시점의 `capture_now()` 결과를 넣습니다. 대상 창이 최소화된 시점에는 해당 스냅샷만 `None`으로 전달하며, 제출 스냅샷이 없으면 이전 화면과 전사를 참고하되 현재 화면은 확인할 수 없다고 모델에 알립니다 (명세 6장). Recent-window의 두 스냅샷은 항상 생략하며, `submitted_ns`와 최근 창의 고정 경계로 입력을 구성합니다.
 - `question_id`는 세션 안에서 고유해야 합니다. 같은 ID로 다시 보내면 DB에 중복 저장되지 않습니다.
 - 동시에 처리하는 질문은 1개입니다. 진행 중에 다시 보내면 새 질문은 `AnswerFailed(code="busy")`로 거절됩니다. UI가 `GENERATING` 동안 제출을 막으면 발생하지 않습니다.
 
@@ -210,7 +213,7 @@ FakeLLM(
 
 # 영상을 보지 않고 특정 시점에서 질문 (연속 질문은 --question 반복)
 .\.venv\Scripts\python.exe -m scripts.offline_replay --transcript-file <클로바노트 전사.txt> --video <강의 영상.mp4> --at 14:00 `
-    --question "아까 ...는 뭐였지?" --question "그럼 ...는?" [--rag hybrid|fake|none] [--fake-llm] [--model gpt-6.1-sol --effort medium]
+    --question "아까 ...는 뭐였지?" --question "그럼 ...는?" [--rag hybrid|fake|none] [--fake-llm] [--model gpt-6.2-sol --effort medium]
 ```
 
 - `demo_context_qa`의 전사 파일은 한 줄에 `[mm:ss] 텍스트` 형식입니다. `live_session`·`offline_replay`의 `--transcript-file`은 클로바노트 내보내기 txt(`참석자 N MM:SS` 머리줄) 형식입니다.
@@ -244,5 +247,5 @@ FakeLLM(
 - **과거 검색이 비는 경우:** 전사는 약 500자 또는 60초가 쌓여야 검색 청크가 됩니다. 강의 시작 직후에는 과거 질문이 일반 질문처럼 처리됩니다.
 - **용어 차이:** 전사가 "레지턴트 팩터"처럼 음성 인식된 표기라, 질문을 "latent factor"로 하면 다른 구간을 찾을 수 있습니다. 데모 질문은 강의에서 실제로 말한 표현을 쓰는 편이 안정적입니다.
 - **답변 중 입력 막기:** 생성 중 새 질문은 `busy`로 거절됩니다.
-- **후속 질문 연결:** `gpt-6-luna`는 후속 질문에도 새 대화 태그를 붙이는 경우가 많았습니다. 연속 대화를 보여 주려면 `gpt-6.1-sol`(medium)을 쓰세요.
+- **후속 질문 연결:** 11월 23일 비교에서 `gpt-6.1-sol`(medium)은 첫 답변이 2.6~3.1초였으며 `gpt-6-luna`보다 후속 질문을 이전 대화에 더 정확히 연결했습니다.
 - **입력 토큰:** 대부분 원본 해상도 화면 이미지입니다. 비용을 줄이려면 `CLUE_IMAGE_DETAIL=low`나 `CLUE_MAX_FRAMES`를 줄이세요(글자 인식 품질은 미측정).

@@ -10,6 +10,17 @@ import numpy as np
 from interface_spec.contracts import CaptureRegion
 
 
+class WindowMinimizedError(RuntimeError):
+    """The selected window still exists but cannot currently be captured."""
+
+
+def _check_window_available(user32, hwnd) -> None:
+    if not user32.IsWindow(hwnd):
+        raise RuntimeError("선택한 창이 닫혔습니다. 프로그램 창을 다시 선택하세요.")
+    if user32.IsIconic(hwnd):
+        raise WindowMinimizedError("선택한 창이 최소화되어 화면 수집을 일시 대기 중입니다.")
+
+
 class CaptureBackend(Protocol):
     def grab(self, region: CaptureRegion) -> np.ndarray: ...
 
@@ -117,10 +128,7 @@ class WindowsWindowCapture:
         gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
         gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
-        if not user32.IsWindow(hwnd):
-            raise RuntimeError("선택한 창이 닫혔습니다. 프로그램 창을 다시 선택하세요.")
-        if user32.IsIconic(hwnd):
-            raise RuntimeError("선택한 창이 최소화되어 캡처할 수 없습니다.")
+        _check_window_available(user32, hwnd)
         rect = wintypes.RECT()
         # DWM frame bounds follow window movement and resize without shadows.
         try:
@@ -131,10 +139,12 @@ class WindowsWindowCapture:
                 raise OSError("DwmGetWindowAttribute failed")
         except (AttributeError, OSError):
             if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                _check_window_available(user32, hwnd)
                 raise RuntimeError("선택한 창의 위치를 확인할 수 없습니다.")
         width, height = rect.right - rect.left, rect.bottom - rect.top
         if width <= 0 or height <= 0:
-            raise RuntimeError("선택한 창이 최소화되어 캡처할 수 없습니다.")
+            _check_window_available(user32, hwnd)
+            raise RuntimeError("선택한 창의 크기를 확인할 수 없습니다.")
 
         class BITMAPINFOHEADER(ctypes.Structure):
             _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
@@ -153,6 +163,7 @@ class WindowsWindowCapture:
         ]
         dc = user32.GetWindowDC(hwnd)
         if not dc:
+            _check_window_available(user32, hwnd)
             raise RuntimeError("선택한 창의 장치 컨텍스트를 가져오지 못했습니다.")
         memdc = gdi32.CreateCompatibleDC(dc)
         if not memdc:
@@ -169,7 +180,9 @@ class WindowsWindowCapture:
             raise RuntimeError("창 캡처용 비트맵을 만들지 못했습니다.")
         old = gdi32.SelectObject(memdc, bitmap)
         try:
-            if not user32.PrintWindow(hwnd, memdc, 2) and not user32.PrintWindow(hwnd, memdc, 0):
+            printed = user32.PrintWindow(hwnd, memdc, 2) or user32.PrintWindow(hwnd, memdc, 0)
+            _check_window_available(user32, hwnd)
+            if not printed:
                 raise RuntimeError("Windows가 선택한 창의 화면을 제공하지 못했습니다.")
             raw = ctypes.string_at(bits, width * height * 4)
             return np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 4).copy()

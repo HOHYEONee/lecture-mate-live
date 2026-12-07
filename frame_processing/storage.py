@@ -22,12 +22,16 @@ class JPEGFrameStore:
             raise ValueError("frames directory must stay inside session_dir")
         self.quality = quality
 
-    def save(self, frame_id: str, bgr: np.ndarray) -> str:
-        if re.fullmatch(r"[A-Za-z0-9_-]+", frame_id) is None:
-            raise ValueError("invalid frame_id")
+    def encode(self, bgr: np.ndarray) -> bytes:
         ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
         if not ok:
             raise OSError("JPEG encoding failed")
+        return encoded.tobytes()
+
+    def save(self, frame_id: str, bgr: np.ndarray) -> str:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", frame_id) is None:
+            raise ValueError("invalid frame_id")
+        payload = self.encode(bgr)
         path = self.frames_dir / f"{frame_id}.jpg"
         # Path.open avoids cv2.imwrite's platform-dependent Unicode path handling.
         # Never overwrite a past representative, even on an ID collision.
@@ -35,7 +39,6 @@ class JPEGFrameStore:
         try:
             with path.open("xb") as stream:
                 created = True
-                payload = encoded.tobytes()
                 if stream.write(payload) != len(payload):
                     raise OSError("incomplete JPEG write")
         except BaseException:

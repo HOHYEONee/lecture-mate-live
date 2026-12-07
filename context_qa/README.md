@@ -37,7 +37,7 @@ flowchart LR
 |---|---|
 | `service.py` | `ContextQAService`: 스레드 관리, 질문 처리, 취소·실패·종료 |
 | `store.py` | `ContextStore`: SQLite 저장·조회 (테이블 7개) |
-| `classifier.py` | 질문 유형 6종 분류 (키워드 규칙) |
+| `classifier.py` | 질문 유형 7종 분류 (키워드 규칙) |
 | `selector.py` | 질문 유형별 화면·전사·이전 대화 선택 |
 | `prompt.py` | 모델 지침과 프롬프트 구성 |
 | `llm.py` | OpenAI 스트리밍 클라이언트, 테스트용 `FakeLLM` |
@@ -60,18 +60,19 @@ flowchart LR
 
 ### 질문 처리
 
-1. 질문을 6종으로 분류합니다(우선순위 순).
+1. 질문을 7종으로 분류합니다(우선순위 순). 단, "지금 화면", "현재", "여기"처럼 현재 화면을 분명히 가리키는 말과 시각 자료 명사가 함께 있으면 반박 다음으로 `current_visual`을 먼저 판정합니다.
 
    | 유형 | 예 | 추가로 보내는 맥락 |
    |---|---|---|
    | `dispute_answer` 답변 반박 | "아까 너는 …라고 했잖아" | 이전 대화 최대 20개 |
    | `dispute_lecture` 강의 반박 | "교수님은 …라고 했는데 맞나요?" | RAG로 찾은 과거 구간 |
+   | `overview` 강의 전체 | "오늘 강의 내용 총정리해줘", "처음부터 지금까지 배운 거 정리해줘" | 강의 시작~질문 시각을 6구간으로 나눈 전사(16,000자 넘으면 구간마다 고르게 발췌) + 구간별 화면 1장(Text 우선), RAG 검색 없음 |
    | `past_visual` 과거 화면 | "아까 나온 그래프" | 과거 구간 + 그 시점 Visual 화면 3장 |
-   | `past` 과거 내용 | "아까 설명한 …" | 과거 구간 ±5분 전사 + 화면 4장 |
+   | `past` 과거 내용 | "아까 설명한 …", "오늘 강의에서 비교한 내용으로 문제 내줘" | 과거 구간 ±5분 전사 + 화면 4장 |
    | `current_visual` 현재 화면 | "지금 이 코드에서 …" | 최근 화면 중 Visual 우선 8장 |
    | `general` 일반 | 그 외 | 최근 화면 8장 |
 
-2. 공통으로 질문 시작·제출 화면 2장, 최근 10분 전사, 최근 이전 대화 5개(같은 대화 태그는 더)를 넣습니다. 이미지는 최대 10장입니다.
+2. Full은 가능한 질문 시작·제출 화면, 최근 10분 전사, 최근 이전 대화 5개(같은 대화 태그는 더)를 넣습니다. 이미지는 최대 10장입니다.
 3. 과거 검색은 `search(질문, top_k=5, until_ms=제출 시각)`를 쓰고, 1위 결과가 질문과 단어를 하나도 공유하지 않으면 버립니다. RAG가 없거나 실패하면 일반 질문처럼 처리합니다.
 4. **모든 자료는 제출 시각 이전 것만** 씁니다.
 
@@ -98,7 +99,7 @@ qa.start(session_id, session_dir, output_queue, on_answer_event, on_error)
 
 `desktop_app/adapters.py`의 `MockContextQA()` 자리에 `create_context_qa()`를 넣으면 연결됩니다. 콜백 스레드, 이벤트별 UI 처리, 오류 코드, 환경변수는 [연결 가이드](../docs/context_qa_usage.md)에 정리했습니다.
 
-필요한 것: `openai==3.49.0`, 환경변수 `OPENAI_API_KEY`, 과거 검색에 `sentence-transformers`. 데모 추천 모델은 `CLUE_MODEL=gpt-6.1-sol`, `CLUE_REASONING_EFFORT=medium`입니다.
+필요한 것: `openai==3.49.0`, 환경변수 `OPENAI_API_KEY`, 과거 검색에 `sentence-transformers`. 기본 API 모델은 `gpt-6.2-sol`이며 `CLUE_MODEL`로 재정의할 수 있습니다. 데모에서 추론 수준을 고정하려면 `CLUE_REASONING_EFFORT=medium`을 사용합니다.
 
 ## 테스트와 확인
 
@@ -115,6 +116,21 @@ qa.start(session_id, session_dir, output_queue, on_answer_event, on_error)
 
 - 테스트: 이 모듈 125개. main과 프레임·음성·앱 브랜치를 합친 상태에서 전체 181개가 통과했습니다(11/23).
 - 다른 스크립트: `demo_context_qa`(이미지 2장 + 짧은 전사로 질문), `show_answers`(질문별 결과 표), `gen_db_doc`(DB 문서 생성).
+
+### 저장 세션 재질문 (`scripts/replay_session.py`)
+
+완료된 Full 세션의 질문을 현재 분류기·선택기로 다시 처리해 맥락을 비교합니다. 분석기의 DB 스냅샷 방식을 사용해 세션 DB와 WAL을 임시 복사본에서 열고, 원본 이미지 파일은 읽기만 합니다. Recent-window 세션은 세션 분석기에서 원래 전략의 기록을 확인합니다.
+
+저장 질문은 제출 시각과 실제 스냅샷을 사용합니다. 스냅샷이 없으면 해당 필드를 비워 둡니다. `--ask`로 추가한 질문은 제출 시각 이하의 마지막 대표 화면을 참조용으로 사용할 수 있습니다. 보고서에 대체 여부가 표시됩니다. 발화와 원본 오디오 종료 시각을 제출 시각으로 제한하며, 이전 답변은 저장된 응답 시간이 경과한 경우에만 재생에 포함합니다. 응답 시간은 벽시계 기준이므로 일시정지 세션에서는 보수적으로 판단합니다.
+
+기본 dry-run은 OpenAI 호출 없이 유형, 예열을 제외한 RAG 시간, 과거·최근 구간, 실제로 보낼 프레임·전사·이전 대화 ID와 미래 자료 개수를 JSON·Markdown으로 기록합니다. 저장한 임베딩과 호환되는 로컬 모델을 사용하며, 로컬 모델이 없어서 FakeEmbedder로 재색인하면 보고서에 표시합니다. `--expect-range`는 지정한 구간의 전사 포함 비율을 계산합니다.
+
+```powershell
+.\.venv312\Scripts\python.exe -m scripts.replay_session --session .\sessions\SESSION_ID --only Q1
+.\.venv312\Scripts\python.exe -m scripts.replay_session --session .\sessions\SESSION_ID --no-db-questions --ask "강의 전체를 요약해 줘" --at 05:30 --expect-range 01:30-03:00
+```
+
+보고서는 `analysis/replay/`에 저장합니다. `--llm`을 명시하면 실행 환경 또는 앱에서 저장한 키를 사용해 선택한 강의 맥락을 OpenAI에 보내며, 실제 답변·응답 시간·토큰을 추가로 기록합니다.
 
 ### 실측 (11/23, 추천 시스템 강의 약 15분)
 

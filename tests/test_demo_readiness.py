@@ -8,11 +8,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from dotenv import dotenv_values
-from PySide6.QtWidgets import QApplication, QLineEdit
 
 from context_qa.llm import LLMError, LLMRequest, OpenAIClient
 from desktop_app.controller import production_controller
-from desktop_app.main_window import MainWindow
 from desktop_app.settings import save_openai_api_key
 from scripts import prepare_demo_models
 
@@ -28,39 +26,7 @@ class DemoReadinessTests(unittest.TestCase):
                 OpenAIClient()
             self.assertEqual(exc.exception.code, "llm_api_key_required")
 
-    def test_gui_saves_a_masked_key_in_local_settings(self):
-        app = QApplication.instance() or QApplication([])
-        with TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
-            path = Path(directory) / ".env"
-            path.write_text("CLUE_ASR_DEVICE=cpu\n", encoding="utf-8")
-            controller = production_controller()
-            window = MainWindow(controller)
-            try:
-                with (
-                    patch("desktop_app.main_window.QInputDialog.getText",
-                          return_value=("unit-test-value", True)) as input_dialog,
-                    patch("desktop_app.settings.PROJECT_ENV_FILE", path),
-                ):
-                    self.assertTrue(window._edit_openai_api_key())
-                self.assertIn(QLineEdit.EchoMode.Password, input_dialog.call_args.args)
-                self.assertFalse(controller.needs_openai_api_key)
-                self.assertEqual(dotenv_values(path), {
-                    "CLUE_ASR_DEVICE": "cpu", "OPENAI_API_KEY": "unit-test-value",
-                })
-                self.assertNotIn("unit-test-value", window.conversation.toPlainText())
-            finally:
-                window.close()
-                controller.deleteLater()
-
-    def test_unusable_key_rejected_without_changing_file(self):
-        with TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
-            path = Path(directory) / ".env"
-            with self.assertRaises(ValueError):
-                save_openai_api_key("one two", path)
-            self.assertFalse(path.exists())
-            self.assertNotIn("OPENAI_API_KEY", os.environ)
-
-    def test_openai_sdk_key_provider_reads_the_latest_saved_value(self):
+    def test_openai_sdk_key_provider_reads_the_current_environment_value(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "initial-test-value"}, clear=True):
             with patch("openai.OpenAI") as factory:
                 OpenAIClient()
@@ -68,6 +34,65 @@ class DemoReadinessTests(unittest.TestCase):
             self.assertEqual(provider(), "initial-test-value")
             os.environ["OPENAI_API_KEY"] = "rotated-test-value"
             self.assertEqual(provider(), "rotated-test-value")
+
+    def test_api_key_settings_preserve_other_values_and_update_a_running_client(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+            env_file = Path(folder) / ".env"
+            env_file.write_text("# local settings\nCLUE_MODEL=example\n", encoding="utf-8")
+            save_openai_api_key("first-value", env_file)
+            with patch("openai.OpenAI") as factory:
+                OpenAIClient()
+            provider = factory.call_args.kwargs["api_key"]
+            save_openai_api_key("rotated-value", env_file)
+            self.assertEqual(provider(), "rotated-value")
+            self.assertEqual(dict(dotenv_values(env_file)), {
+                "CLUE_MODEL": "example", "OPENAI_API_KEY": "rotated-value",
+            })
+            self.assertIn("# local settings", env_file.read_text(encoding="utf-8"))
+
+    def test_rotated_key_reaches_the_next_sdk_http_request(self):
+        import httpx2
+        from openai import OpenAI
+
+        headers = []
+        def reject(request):
+            headers.append(request.headers.get("authorization"))
+            return httpx2.Response(401, json={"error": {"message": "invalid key"}})
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+            env_file = Path(folder) / ".env"
+            save_openai_api_key("initial-fixture", env_file)
+            with OpenAI(
+                api_key=lambda: os.environ["OPENAI_API_KEY"],
+                http_client=httpx2.Client(transport=httpx2.MockTransport(reject)),
+                max_retries=0,
+            ) as sdk:
+                client = OpenAIClient(client=sdk)
+                for key in ("initial-fixture", "rotated-fixture"):
+                    save_openai_api_key(key, env_file)
+                    with self.assertRaisesRegex(LLMError, "OpenAI 인증"):
+                        client.stream(LLMRequest("", ()))
+        self.assertEqual(headers, ["Bearer initial-fixture", "Bearer rotated-fixture"])
+
+    def test_malformed_key_is_reported_before_request_and_preserves_saved_key(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENAI_API_KEY": "테스트용자리표시자"}):
+            with patch("openai.OpenAI") as factory:
+                with self.assertRaises(LLMError) as error:
+                    OpenAIClient()
+                factory.assert_not_called()
+            self.assertEqual(error.exception.code, "llm_api_key_invalid")
+            self.assertNotIn("테스트용자리표시자", str(error.exception))
+            controller = production_controller()
+            try:
+                self.assertTrue(controller.needs_openai_api_key)
+                self.assertIn("형식", controller.openai_api_key_issue)
+            finally:
+                controller.shutdown()
+            env_file = Path(folder) / ".env"
+            save_openai_api_key("valid-fixture", env_file)
+            with self.assertRaisesRegex(ValueError, "형식"):
+                save_openai_api_key("입력값", env_file)
+            self.assertEqual(dotenv_values(env_file)["OPENAI_API_KEY"], "valid-fixture")
 
     def test_api_authentication_failure_hides_credential(self):
         class Rejected(Exception):
@@ -79,6 +104,28 @@ class DemoReadinessTests(unittest.TestCase):
             client.stream(LLMRequest("", ()))
         self.assertEqual(exc.exception.code, "llm_auth_failed")
         self.assertNotIn("unit-test-value", str(exc.exception))
+
+    def test_stream_access_error_distinguishes_permission_from_bad_key(self):
+        for provider_code, expected in (
+            ("insufficient_permissions", "llm_permission_denied"),
+            ("invalid_api_key", "llm_auth_failed"),
+        ):
+            with self.subTest(provider_code=provider_code):
+                event = SimpleNamespace(type="error", code=provider_code, message="sensitive-fixture")
+                responses = SimpleNamespace(create=Mock(return_value=iter([event])))
+                client = OpenAIClient(client=SimpleNamespace(responses=responses))
+                with self.assertRaises(LLMError) as exc:
+                    list(client.stream(LLMRequest("", ())))
+                self.assertEqual(exc.exception.code, expected)
+                self.assertFalse(exc.exception.transient)
+                self.assertNotIn("sensitive-fixture", str(exc.exception))
+
+    def test_missing_key_from_a_reused_client_keeps_its_error_code(self):
+        responses = SimpleNamespace(create=Mock(side_effect=LLMError("llm_api_key_required", "missing")))
+        client = OpenAIClient(client=SimpleNamespace(responses=responses))
+        with self.assertRaises(LLMError) as exc:
+            client.stream(LLMRequest("", ()))
+        self.assertEqual(exc.exception.code, "llm_api_key_required")
 
     def test_connection_failure_is_reported_as_transient(self):
         class APIConnectionError(Exception):

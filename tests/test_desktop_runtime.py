@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import get_ident
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +9,33 @@ from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_paddle_creation_warmup_inference_and_release_share_python_worker(self):
+        from frame_processing.classification import PlusLClassifier
+
+        threads = []
+        def track(*_args):
+            threads.append(get_ident())
+
+        paddle = Mock(spec=PlusLClassifier)
+        paddle.warm_up.side_effect = track
+        paddle.classify.side_effect = track
+        paddle.close.side_effect = track
+        classifier = runtime.AutoFrameClassifier(Mock(), require_gpu=True)
+        self.addCleanup(classifier.close)
+        with (
+            patch.object(runtime, "run_probe", return_value={"ok": True, "index": 0, "name": "GPU"}),
+            patch("frame_processing.classification.PlusLClassifier",
+                  side_effect=lambda *args: (track(*args), paddle)[1]),
+            ThreadPoolExecutor(max_workers=1) as capture,
+        ):
+            classifier.prepare()
+            classifier.warm_up(640, 480)
+            capture.submit(classifier.classify, object()).result()
+            classifier.close()
+        self.assertEqual(len(threads), 4)
+        self.assertEqual(len(set(threads)), 1)
+        self.assertNotEqual(threads[0], get_ident())
+
     def test_frame_auto_uses_detected_cuda_ordinal(self):
         notice = Mock()
         with (
@@ -14,6 +43,8 @@ class RuntimeTests(unittest.TestCase):
             patch("frame_processing.classification.PlusLClassifier") as factory,
         ):
             classifier = runtime.AutoFrameClassifier(notice)
+            classifier.prepare()
+            factory.return_value.warm_up.assert_not_called()
             classifier.warm_up(160, 120)
             factory.assert_called_once_with("gpu:2")
             factory.return_value.warm_up.assert_called_once_with(160, 120)

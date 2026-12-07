@@ -98,6 +98,14 @@ class HybridRAGIndex(SentenceChunking):
         self._query_vectors = OrderedDict()
 
     # [외부 호출 / SQL 읽기는 호출자] DB 등에서 받은 청크의 세션·모델·차원을 검증해 메모리 인덱스를 복원한다.
+    @property
+    def runtime_settings(self) -> dict:
+        return {
+            "embedding_model": self._embedder.model_name,
+            "reranker_model": getattr(self._reranker, "model_name", None),
+            "chunking_mode": self.chunking_mode,
+        }
+
     def start(self, session_id, restored_chunks) -> None:
         with self._writer, self._state_lock:
             if self._session is not None:

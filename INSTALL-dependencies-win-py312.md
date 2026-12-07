@@ -14,23 +14,30 @@ RTX 4060 Ti는 Ada(8.9), RTX 5060은 Blackwell(12.0)입니다. CUDA 12.8부터 B
 
 ## 설치
 
-PowerShell에서 아래 두 명령을 실행합니다. 설치는 사용자별 가상환경 `.venv312`와
+Python 3.12 x64와 Python Launcher를 설치한 뒤 프로젝트 루트에서 **`CLUE 실행.vbs`**를 더블클릭합니다.
+누락된 환경을 준비하는 동안 설치 창이 진행 상황을 표시하고 완료되면 앱이 자동 실행됩니다.
+설치 오류는 `clue-launch.log`에서, 앱 시작 및 모델 초기화 오류는 `clue.log`에서 확인할 수 있습니다.
+
+설치는 프로젝트의 가상환경 `.venv312`와
 프로젝트의 `models/`, `.cache/`를 사용하고, NVIDIA 드라이버나 시스템 PATH를
-수정하지 않습니다. `nvidia-smi`에서 NVIDIA 장치가 확인되면 GPU 휠과 GPU 모델을
-함께 준비합니다. AMD·Intel·GPU 없는 PC는 CPU 프로필로 설치합니다.
+수정하지 않습니다. 서비스 설치는 CUDA 12.9를 지원하는 NVIDIA GPU와 드라이버를 요구합니다.
+`nvidia-smi` 장치 확인을 통과하면 GPU 휠과 GPU 모델을 준비합니다. 실제 호환성은 앱의 모델별 워밍업으로 판정합니다.
+공통 최소 VRAM 수치는 아직 확정하지 않았습니다. 아래 검증 사례와 실행 진단을 참고하세요.
+
+개발 또는 설치 진단은 PowerShell에서 실행합니다.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diagnose
 ```
 
-`-CpuOnly`는 GPU 의존성 설치를 생략합니다. `-SkipModels`는 이미 모델을 갖고 있거나
+`-CpuOnly`는 개발용 CPU 프로필입니다. 이 프로필은 별도로 `run-demo.ps1 -Development`와 개발 환경 옵션을 사용합니다. `-SkipModels`는 이미 모델을 갖고 있거나
 네트워크 연결 없이 GUI만 점검할 때 사용합니다. Python Launcher 대신 Python 실행 파일을
 직접 사용하려면 `-PythonExecutable <경로>`를 지정합니다.
 
 GPU 설치는 공식 Paddle CUDA 12.9 휠을 `.cache/wheels/`에 내려받아 재사용합니다.
 휠을 미리 받은 환경에서는 `-PaddleWheel <공식 cu129 휠 경로>`를 지정할 수 있습니다.
-GPU 패키지 설치에 실패하면 경고와 함께 CPU 프로필 준비를 진행합니다.
+GPU 패키지 설치에 실패하면 설치를 중단하고 원인을 표시합니다.
 
 모델 준비가 중단됐다면 아래 명령을 다시 실행합니다. 모델의 기본 경로는 설치 폴더를
 기준으로 결정되며, 준비된 파일은 그대로 사용합니다. CPU 전용 설치는 `--gpu`를 생략합니다.
@@ -41,7 +48,7 @@ GPU 패키지 설치에 실패하면 경고와 함께 CPU 프로필 준비를 �
 
 설치 명령으로 모델을 각 PC에서 내려받습니다. 소스 배포에는 가중치가 포함되지 않습니다.
 [PP-DocLayout_plus-L](https://huggingface.co/PaddlePaddle/PP-DocLayout_plus-L) ·
-[Whisper base](https://huggingface.co/Systran/faster-whisper-base) ·
+[개발용 Whisper base](https://huggingface.co/Systran/faster-whisper-base) ·
 [Whisper large-v3-turbo](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) ·
 [MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
 
@@ -80,10 +87,10 @@ cuBLAS·cuDNN 버전과 충돌하므로 통합 설치에서 제외합니다.
 
 ## 시작 경로와 DLL 충돌
 
-1. `python -m desktop_app.main`이 프로젝트 `.env`를 읽고 PySide6 앱과 `production_controller()`를 만듭니다. 이때 모델은 지연 로딩 상태입니다.
-2. 수집을 시작하면 제어 작업 스레드가 맥락 모듈, 프레임 모듈, 오디오 모듈 순서로 시작합니다.
-3. 이전 프레임 초기화는 `FrameProcessor.start()` → `PlusLClassifier` → Paddle → PaddleOCR·PaddleX → ModelScope의 torch 가져오기 순서에 노출됐습니다. 임베딩과 재정렬도 각자의 첫 실행 때 torch를 불러올 수 있습니다.
-4. Windows GPU 분류기는 가중치 파일을 확인한 뒤 설치된 torch를 먼저 불러옵니다. 이어서 선택한 CUDA 장치에서 PaddleOCR 모델을 초기화합니다. 워밍업이 끝나면 정기 캡처가 시작됩니다. 자동 모드에서는 GPU 검사 실패 원인과 CPU 전환이 GUI에 표시됩니다. GPU 강제 모드에서는 `PROCESSING_FAILED`와 함께 세션 시작을 중단합니다.
+1. `CLUE 실행.vbs`가 `pythonw.exe`로 설치 상태를 확인하고 PySide6 창을 표시합니다. 창이 열린 뒤 모델을 준비합니다.
+2. 수집 전 프레임 분류기와 Whisper, 활성 검색 모델을 로드합니다. WASAPI 장치와 리샘플러를 준비합니다.
+3. Full의 Paddle 모델은 전용 Python 작업 스레드에서 생성, 워밍업, 추론, 종료를 수행합니다. 임베딩과 재정렬은 CPU에서 사전 로딩합니다.
+4. Windows GPU 분류기는 가중치 파일을 확인한 뒤 설치된 torch를 먼저 불러옵니다. 이어서 선택한 CUDA 장치에서 PaddleOCR 모델을 초기화합니다. 워밍업이 끝나면 정기 캡처가 시작됩니다. 검사 또는 워밍업 실패 시 GUI에 원인을 표시하고 세션 시작을 중단합니다.
 
 `WinError 127`은 DLL이 의존하는 함수의 진입점을 찾지 못했다는 뜻입니다. Windows는
 DLL 이름만으로 탐색할 때 프로세스에 로드된 모듈도 검사하므로, CUDA 12와 13 휠이
@@ -110,8 +117,7 @@ cuDNN 부품의 버전이 다르면 충돌이 재현됐습니다.
 ## RTX 4060 Ti 및 RTX 5060 검증
 
 각 머신에서 [프레임 가중치](frame_processing/README.md#가중치와-실행)를 준비합니다.
-기본 자동 선택을 확인하려면 현재 PowerShell과 프로젝트 `.env`에서
-`CLUE_FRAME_CLASSIFIER`와 `CLUE_ASR_DEVICE` 설정을 비웁니다. `run-demo.ps1 -Diagnose`가
+기본 서비스 실행은 자동 GPU 선택으로 시작합니다. `run-demo.ps1 -Diagnose`가
 하드웨어, 가용 VRAM, 드라이버, 모델 파일 및 각 워밍업 결과를 출력합니다. 아래 동일 프로세스
 검사도 실행할 수 있습니다.
 

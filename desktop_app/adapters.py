@@ -77,7 +77,7 @@ class MockFrameProcessor:
         self.running = False
         self.paused = False
 
-    def capture_now(self, source: FrameSource) -> FrameRecord:
+    def capture_now(self, source: FrameSource) -> FrameRecord | None:
         if source not in (FrameSource.QUESTION_START, FrameSource.QUESTION_SUBMIT):
             raise ValueError("capture_now only accepts question snapshot sources")
         if not self.running or self.session_id is None or self.clock is None:
