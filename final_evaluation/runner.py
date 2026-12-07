@@ -1,11 +1,14 @@
 """Question coordination, staggered workers, and durable attempt telemetry."""
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
 from threading import Thread
 from time import monotonic_ns, sleep
+from typing import TYPE_CHECKING
 
 from context_qa.evaluation import PRICING_DATE, PRICING_SOURCE, STANDARD_PRICING, capture_attempt, total_cost, total_usage
 from context_qa.llm import LLMError, Usage, is_transient, retry_after_seconds
@@ -16,6 +19,9 @@ from .conditions import Prepared, prepare
 from .dataset import Dataset, parse_lecture_time
 from .snapshot import Snapshot, SnapshotJournal
 from .storage import CONDITIONS, RunStore
+
+if TYPE_CHECKING:
+    from rag.index import FrozenRAGSearch
 
 NS_PER_SECOND = 1_000_000_000
 PREPROCESS_S = 5
@@ -57,6 +63,7 @@ class QuestionBatch:
     lecture_ms: int | None
     notes: str
     snapshot: Snapshot | None = None
+    rag_search: FrozenRAGSearch | None = None
     tasks: dict[str, ConditionTask] = field(default_factory=dict)
 
 
@@ -77,6 +84,7 @@ class EvaluationRun:
         self.index = 0
         self.batch: QuestionBatch | None = None
         self.snapshot: Snapshot | None = None
+        self.rag_search: FrozenRAGSearch | None = None
         self.phase = "collecting"
         self.worker: Thread | None = None
         self.history: dict[str, list[QAPair]] = {"full": [], "recent_window": []}
@@ -180,6 +188,9 @@ class EvaluationRun:
             ids = self.store.add_question(question.question_id, self.snapshot.snapshot_id, metadata, manifest, order)
             if not follow_up and self.snapshot.submit_frame is None:
                 raise RuntimeError("전처리 마감까지 제출 화면을 확보하지 못했습니다.")
+            if not follow_up and self.rag is not None:
+                self.rag_search = self.rag.frozen_search_index(batch.snapshot.session_id, batch.snapshot.chunks)
+            batch.rag_search = self.rag_search
             start = self.clock()
             interval = round(self.settings["launch_interval_s"] * NS_PER_SECOND)
             batch.tasks = {condition: ConditionTask(ids[condition], index, start + index * interval)
@@ -271,7 +282,8 @@ class EvaluationRun:
             if task.prepared is None:
                 self.notify("context", condition, "맥락 처리 중")
                 task.prepared = prepare(condition, batch.snapshot, question.question_id, question.question,
-                                        self.store.folder, self.settings, tuple(self.history.get(condition, ())), self.rag)
+                                        self.store.folder, self.settings, tuple(self.history.get(condition, ())),
+                                        batch.rag_search)
                 task.context_done_ns = self.clock()
             if task.input_record is None:
                 task.input_record = task.prepared.record(self.store.folder)

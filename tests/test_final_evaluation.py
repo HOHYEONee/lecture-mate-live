@@ -27,7 +27,7 @@ from final_evaluation.snapshot import SnapshotJournal
 from final_evaluation.storage import CONDITIONS, RunStore, read_run
 from frame_processing import FrameProcessor
 from frame_processing.pipeline import Observation
-from interface_spec.contracts import CaptureRegion, FrameDecision, FrameRecord, FrameSource, FrameType, RAGChunkRecord, TranscriptSegment
+from interface_spec.contracts import CaptureRegion, FrameDecision, FrameRecord, FrameSource, FrameType, TranscriptSegment
 from rag import HybridRAGIndex
 from session_analyzer.analysis import analyze
 from session_analyzer.reader import read_session
@@ -103,20 +103,34 @@ class SnapshotTests(unittest.TestCase):
             ready = TranscriptSegment(folder.name, "ready", 500, 1000, "gradient eligible")
             late = TranscriptSegment(folder.name, "late", 1000, 1500, "gradient SECRET_LATE")
             future_audio = TranscriptSegment(folder.name, "future", 1400, 1600, "SECRET_FUTURE", 3000)
+            live_rag = HybridRAGIndex(embedder=FakeEmbedder(), chunking_mode="duration", max_chunk_ms=1)
+            live_rag.start(folder.name, ())
             now = 5
-            journal.publish((ready, future_audio))
+            ready_chunks = live_rag.index_transcript(ready)
+            journal.publish((ready, future_audio, *ready_chunks))
             now = 7
-            journal.publish((late,))
+            late_chunks = live_rag.index_transcript(late)
+            journal.publish((late, *late_chunks))
             now = 8
             snap = journal.freeze(folder, 2_000_000_000, 0, 5_000_000_000)
             self.assertEqual(snap.transcripts, (ready,))
+            self.assertEqual(snap.chunks, ready_chunks)
+            frozen_rag = live_rag.frozen_search_index(snap.session_id, snap.chunks)
             self.assertIn("late", {item["id"] for item in journal.audit() if item["available_ns"] > snap.cutoff_ns})
             for name in CONDITIONS:
-                prepared = prepare(name, snap, "Q01", "gradient?", folder, PROMPT_SETTINGS)
+                prepared = prepare(name, snap, "Q01", "아까 gradient 설명은?", folder, PROMPT_SETTINGS,
+                                   rag_search=frozen_rag)
                 payload = json.dumps(prepared.record(folder), ensure_ascii=False)
                 self.assertNotIn("SECRET_LATE", payload, name)
                 self.assertNotIn("SECRET_FUTURE", payload, name)
-            self.assertIn(late, journal.freeze(folder, 3_000_000_000, 8_000_000_000, 8_000_000_000).transcripts)
+                self.assertEqual(
+                    {hit["chunk_id"] for search in prepared.searches for hit in search["hits"]},
+                    {ready_chunks[0].chunk_id} if name in {"full", "b"} else set(),
+                )
+            next_snap = journal.freeze(folder, 3_000_000_000, 8_000_000_000, 8_000_000_000)
+            self.assertIn(late, next_snap.transcripts)
+            self.assertEqual(next_snap.chunks, ready_chunks + late_chunks)
+            live_rag.stop()
 
     def test_frames_rag_and_history_are_scoped(self):
         with TemporaryDirectory() as directory:
@@ -133,16 +147,17 @@ class SnapshotTests(unittest.TestCase):
                                  FrameSource.QUESTION_SUBMIT, None, FrameDecision.QUESTION_SNAPSHOT)
             past = TranscriptSegment(folder.name, "old1", 5000, 6000, "gradient descends")
             recent = TranscriptSegment(folder.name, "new", 800_000, 810_000, "RECENT_TRANSCRIPT")
-            embedder = FakeEmbedder()
-            vector = tuple(embedder.encode([past.text])[0])
-            chunk = RAGChunkRecord(folder.name, "chunk1", 5000, 6000, past.text, (past.segment_id,), vector, embedder.model_name)
-            journal.publish((submit, past, recent, chunk))
+            live_rag = HybridRAGIndex(embedder=FakeEmbedder(), chunking_mode="duration", max_chunk_ms=1)
+            live_rag.start(folder.name, ())
+            journal.publish((submit, past, recent, *live_rag.index_transcript(past)))
             snap = journal.freeze(folder, 835_500_000_000, 100, 200)
+            rag_search = live_rag.frozen_search_index(snap.session_id, snap.chunks)
+            live_rag.stop()
             self.assertEqual(snap.storage_metrics()["recent_window"]["stored_count"], 30)
             self.assertEqual(snap.storage_metrics()["recent_window"]["cumulative_write_count"], 36)
             history = (QAPair("opaque-past-answer", "prior question", "SECRET_HISTORY", 5, 835_500),)
             requests = {condition: prepare(condition, snap, "Q02", "아까 gradient 설명은?",
-                                           folder, PROMPT_SETTINGS, history, HybridRAGIndex(embedder=embedder))
+                                           folder, PROMPT_SETTINGS, history, rag_search)
                         for condition in CONDITIONS}
             a, b, c = [requests[key] for key in ("a", "b", "c")]
             self.assertEqual(a.prompt.request.parts, (TextPart("아까 gradient 설명은?"),))
@@ -234,7 +249,16 @@ class RunTests(unittest.TestCase):
             resources = SessionManager(tmp).start_session()
             journal = SnapshotJournal()
             errors, events = [], []
-            context = ContextQAService(on_context_available=journal.publish)
+            rag = HybridRAGIndex(embedder=FakeEmbedder(), chunking_mode="duration", max_chunk_ms=1)
+            prepare_corpus = rag.frozen_search_index
+
+            def record_corpus_ready(session_id, chunks):
+                frozen = prepare_corpus(session_id, chunks)
+                events.append(("corpus_ready", "", ""))
+                return frozen
+
+            rag.frozen_search_index = Mock(side_effect=record_corpus_ready)
+            context = ContextQAService(on_context_available=journal.publish, rag=rag)
             frame = FrameProcessor(
                 backend=Mock(grab=lambda _: np.zeros((720, 1280, 3), np.uint8)),
                 classifier_factory=lambda: Mock(classify=lambda _: FrameType.VISUAL, runtime_settings={}),
@@ -250,7 +274,7 @@ class RunTests(unittest.TestCase):
             self.addCleanup(context.drain_and_stop)
             self.addCleanup(frame.stop)
             self.addCleanup(audio.stop)
-            run = EvaluationRun(dataset(), resources, journal, frame, audio, llm, PROMPT_SETTINGS, None,
+            run = EvaluationRun(dataset(), resources, journal, frame, audio, llm, PROMPT_SETTINGS, rag,
                                 lambda *event: events.append(event))
 
             sleep(.08)
@@ -263,6 +287,10 @@ class RunTests(unittest.TestCase):
             self.assertFalse(run.worker.is_alive())
             self.assertEqual(resources.clock.now_ns(), first_time)
             self.assertEqual(run.phase, "failed", events)
+            first_rag_search = run.batch.rag_search
+            self.assertIsNotNone(first_rag_search)
+            self.assertLess(events.index(("corpus_ready", "", "")),
+                            next(i for i, event in enumerate(events) if event[0] == "context"))
             self.assertTrue(llm.other_during_full.is_set())
             with self.assertRaises(RuntimeError):
                 run.retry("full")
@@ -273,9 +301,12 @@ class RunTests(unittest.TestCase):
             self.assertEqual(run.phase, "follow_up")
             resources.output_queue.put(TranscriptSegment(resources.session_id, "late", 2, 4, "SECRET_LATE"))
             resources.output_queue.join()
+            context.wait_rag_idle()
             run.submit()
             run.worker.join(8)
             self.assertEqual(run.phase, "collecting", events)
+            self.assertIs(run.batch.rag_search, first_rag_search)
+            self.assertEqual(rag.frozen_search_index.call_count, 1)
             result = read_run(resources.session_dir)
             q1, q2 = result["questions"]
             self.assertEqual(q1["snapshot_id"], q2["snapshot_id"])

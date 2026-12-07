@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from queue import Queue
+from unittest.mock import Mock, patch
 
 from context_qa import ContextQAService, ContextStore, FakeEmbedder, FakeRAG
 from interface_spec.contracts import ModuleError, RAGIndexAPI, TranscriptSegment
@@ -212,6 +215,91 @@ class HybridRAGIntegrationTests(unittest.TestCase):
         with ContextStore(SID, self.session_dir / "metadata.db") as store:
             covered = sorted(s for c in store.load_chunks() for s in c.segment_ids)
         self.assertEqual(covered, ["t0", "t1", "t2", "t3"])
+
+    def test_frozen_cuda_inference_serializes_shared_models_but_cpu_encoder_can_overlap(self):
+        for device in ("cpu", "cuda"):
+            with self.subTest(embedding_device=device):
+                ranked = threading.Event()
+                release = threading.Event()
+                second_started = threading.Event()
+                second_encoded = threading.Event()
+                embedder = FakeEmbedder()
+                embedder.device = device
+                encode = embedder.encode
+
+                def encode_query(texts):
+                    if texts == ["gradient second"]:
+                        second_encoded.set()
+                    return encode(texts)
+
+                def score(query, texts):
+                    if query == "gradient first":
+                        ranked.set()
+                        if not release.wait(3):
+                            raise RuntimeError("test did not release the reranker")
+                    return [1.] * len(texts)
+
+                embedder.encode = encode_query
+                reranker = Mock(device="cuda", actual_device="cuda", score=Mock(side_effect=score))
+                index = self.HybridRAGIndex(embedder=embedder, reranker=reranker, chunking_mode="duration",
+                                            max_chunk_ms=1)
+                index.start(SID, ())
+                chunks = index.index_transcript(seg(0, "gradient descent"))
+                frozen = index.frozen_search_index(SID, chunks)
+
+                def second_search():
+                    second_started.set()
+                    return frozen.search("gradient second", 1)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(frozen.search, "gradient first", 1)
+                    try:
+                        self.assertTrue(ranked.wait(2))
+                        second = pool.submit(second_search)
+                        self.assertTrue(second_started.wait(2))
+                        self.assertEqual(second_encoded.wait(.2 if device == "cuda" else 2), device == "cpu")
+                    finally:
+                        release.set()
+                    self.assertTrue(first.result(timeout=3))
+                    self.assertTrue(second.result(timeout=3))
+                self.assertEqual(reranker.score.call_count, 2)
+                index.stop()
+
+    @unittest.skipUnless(os.environ.get("CLUE_TEST_REAL_EMBEDDINGS") == "1", "opt-in local model test")
+    def test_real_windowed_passages_are_encoded_only_at_ingest(self):
+        from rag.embeddings import DEFAULT_EMBEDDING_REVISION, SentenceTransformerEmbedder
+
+        embedder = SentenceTransformerEmbedder(local_files_only=True, revision=DEFAULT_EMBEDDING_REVISION)
+        embedder.prepare()
+        index = self.HybridRAGIndex(embedder=embedder, chunking_mode="duration", chunk_chars=2_000,
+                                    max_chunk_ms=1)
+        index.start(SID, ())
+        query = "gradient descent"
+        with patch.object(embedder._model, "encode", wraps=embedder._model.encode) as model_encode:
+            long_chunk = index.index_transcript(seg(0, ("matrix derivative learning rate " * 24) + "gradient descent"))
+            other = index.index_transcript(seg(1, "convergence and loss functions"))
+            self.assertGreater(len(model_encode.call_args_list[0].args[0]), 1)
+            self.assertEqual(model_encode.call_count, 2)
+
+            frozen = index.frozen_search_index(SID, long_chunk + other)
+            repeated = index.frozen_search_index(SID, long_chunk + other)
+            self.assertIs(repeated._corpus, frozen._corpus)
+            self.assertEqual(model_encode.call_count, 2)
+            full_hits = frozen.search(query, 2, until_ms=1_900)
+            text_hits = frozen.search(query, 2, until_ms=1_900)
+            self.assertTrue(full_hits)
+            self.assertEqual(full_hits, text_hits)
+            self.assertEqual(full_hits, index.search(query, 2, until_ms=1_900))
+            self.assertEqual([c.args[0] for c in model_encode.call_args_list[2:]], [[query]] * 3)
+
+            incoming_text = "late gradient example"
+            incoming = index.index_transcript(seg(2, incoming_text))
+            expanded = index.frozen_search_index(SID, long_chunk + other + incoming)
+            self.assertIn(incoming[0].chunk_id, {hit.chunk_id for hit in expanded.search(query, 3)})
+            self.assertEqual(frozen.search(query, 3), full_hits)
+            self.assertEqual([c.args[0] for c in model_encode.call_args_list[5:]],
+                             [[incoming_text], [query], [query]])
+        index.stop()
 
 
 if __name__ == "__main__":

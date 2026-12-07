@@ -1,20 +1,24 @@
 """RAGIndexAPI: bounded text chunks, BM25/cosine RRF, and snapshot searches."""
 
+from __future__ import annotations
+
 # [주요 설정 목록] 위치(함수) | 파라미터: 값 (설명)
 # HybridRAGIndex.__init__ | chunk_chars: 500 (청크 글자 수 상한), max_chunk_ms: 15000 (발화 시간 기준 확정 목표), long_sentence_ms: 30000 (EC 재분할), chunking_mode: "sentence_duration" (15초+문장)
 # HybridRAGIndex.__init__ | rrf_k: 60 (BM25·의미 검색 순위 융합 상수), tokenizer: None (기본 Kiwi 사용)
 # HybridRAGIndex.__init__ | reranker: None (선택 기능; KoReranker 주입 시 활성화), rerank_candidates: 10 (기본 후보 수)
 # HybridRAGIndex.__init__ | maxsize: 4096 (형태소 분석 결과 캐시 항목 수)
 # HybridRAGIndex._prepare_search_corpus | BM25 k1: 1.5 (빈도 포화), b: 0.75 (문서 길이 보정; 0.25=1-b, 2.5=k1+1)
-# HybridRAGIndex._rank_candidates | min_score: 0 (각 검색의 양수 점수만 후보에 포함)
+# _rank_candidates | min_score: 0 (각 검색의 양수 점수만 후보에 포함)
 # HybridRAGIndex._remember_query | query_cache_size: 128 (최근 질문 임베딩 캐시 크기)
 # HybridRAGIndex.search | top_k: 호출자 지정 (최종 반환 수), until_ms: None (전체 시간), rerank: True (주입된 모델 사용)
 
 from collections import Counter, OrderedDict, defaultdict
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 from threading import Lock, RLock
+from types import MappingProxyType
 
 import numpy as np
 
@@ -57,6 +61,58 @@ def unit_vector(values):
     return tuple(x / length for x in vector)
 
 
+SearchCorpus = tuple[np.ndarray, np.ndarray, Mapping[str, tuple[np.ndarray, np.ndarray]]]
+
+
+def _encode_query(encode, query):
+    encoded = encode([query])
+    if len(encoded) != 1:
+        raise ValueError("embedder returned the wrong number of query vectors")
+    return unit_vector(encoded[0])
+
+
+def _uses_cuda(model):
+    device = str(getattr(model, "actual_device", None) or getattr(model, "device", "cpu"))
+    return device == "auto" or device.startswith("cuda")
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenRAGSearch:
+    """Read-only corpus and model functions, with no reference to live index state."""
+
+    _chunks: tuple[RAGChunkRecord, ...]
+    _corpus: SearchCorpus | None
+    _latest_end_ms: int
+    _encode: Callable
+    _tokenize: Callable
+    _encoder_lock: Lock
+    _rerank: Callable | None
+    _reranker_lock: Lock
+    _rrf_k: int
+    _rerank_candidates: int
+
+    def search(self, query, top_k, until_ms=None, *, rerank=True):
+        if top_k < 1:
+            raise ValueError("top_k must be positive")
+        if until_ms is not None and until_ms < self._latest_end_ms:
+            raise ValueError("frozen corpus was prepared for a later search boundary")
+        if not query.strip() or self._corpus is None:
+            return ()
+        with self._encoder_lock:
+            vector = _encode_query(self._encode, query)
+        if len(vector) != len(self._chunks[0].embedding):
+            raise ValueError("query embedding dimension mismatch")
+        return _rank_hits(
+            self._chunks, self._corpus, query, vector, set(self._tokenize(query)), top_k,
+            rrf_k=self._rrf_k, rerank_candidates=self._rerank_candidates,
+            score=self._score if rerank and self._rerank is not None else None,
+        )
+
+    def _score(self, query, texts):
+        with self._reranker_lock:
+            return self._rerank(query, texts)
+
+
 class HybridRAGIndex(SentenceChunking):
     # [설정] chunk_chars: 500 (최대 글자 수), max_chunk_ms: 15000 (목표 시간), long_sentence_ms: 30000 (연결어미 재분할 기준).
     # [설정] chunking_mode: sentence_duration (기본), sentence (문장), duration (기존 시간/글자 방식).
@@ -80,12 +136,15 @@ class HybridRAGIndex(SentenceChunking):
         self._rerank_candidates = rerank_candidates
         # 동일 텍스트의 형태소 분석 재사용; 테스트에서는 비교용 토크나이저 주입 가능.
         # [설정] maxsize: 4096 (형태소 분석 결과 캐시 최대 항목 수).
-        self._tokenize = lru_cache(maxsize=4096)(tokenizer or tokenize)
+        self._tokenizer = tokenizer or tokenize
+        self._tokenize = lru_cache(maxsize=4096)(self._tokenizer)
         self._state_lock = RLock()
         self._writer = Lock()
         self._encoder = Lock()
+        self._reranker_lock = Lock()
         self._session = None
         self._chunks = ()
+        self._chunks_by_id = {}
         self._pending = []
         self._seen = set()
         self._restored_single = {}
@@ -97,17 +156,32 @@ class HybridRAGIndex(SentenceChunking):
         self._search_corpus = None
         self._query_vectors = OrderedDict()
 
-    def frozen_search_index(self, session_id, chunks):
-        """Use the existing ranking policy with only the committed snapshot corpus."""
-        index = HybridRAGIndex(
-            embedder=self._embedder, chunk_chars=self._chunk_chars, rrf_k=self._rrf_k,
-            max_chunk_ms=self._max_chunk_ms, tokenizer=self._tokenize, reranker=self._reranker,
-            rerank_candidates=self._rerank_candidates, chunking_mode=self.chunking_mode,
-            long_sentence_ms=self.long_sentence_ms,
+    def frozen_search_index(self, session_id, chunks) -> FrozenRAGSearch:
+        """Prepare the allowlisted chunks using the passage vectors created at indexing."""
+        chunks = tuple(chunks)
+        with self._state_lock:
+            self._require_started()
+            if session_id != self._session or any(self._chunks_by_id.get(c.chunk_id) != c for c in chunks):
+                raise ValueError("snapshot chunks must match the active session index")
+            generation = self._generation
+            passages = {c.chunk_id: self._passages.get(c.chunk_id) for c in chunks}
+        if len(passages) != len(chunks):
+            raise ValueError("snapshot chunks must have unique IDs")
+        if getattr(self._embedder, "encode_with_passages", None) is not None and any(
+            group is None for group in passages.values()
+        ):
+            raise RuntimeError("snapshot passage vectors must be available before freezing")
+        corpus = self._prepare_search_corpus(generation, chunks, passages) if chunks else None
+        reranker_lock = (
+            self._encoder if _uses_cuda(self._embedder) and _uses_cuda(self._reranker)
+            else self._reranker_lock
         )
-        index._encoder = self._encoder
-        index.start(session_id, chunks)
-        return index
+        return FrozenRAGSearch(
+            chunks, corpus, max((c.end_ms for c in chunks), default=0),
+            self._embedder.encode, self._tokenizer, self._encoder,
+            self._reranker.score if self._reranker is not None else None, reranker_lock,
+            self._rrf_k, self._rerank_candidates,
+        )
 
     # [외부 호출 / SQL 읽기는 호출자] DB 등에서 받은 청크의 세션·모델·차원을 검증해 메모리 인덱스를 복원한다.
     @property
@@ -151,6 +225,7 @@ class HybridRAGIndex(SentenceChunking):
                 if any(a < prev_b for (_, prev_b, _), (a, _, _) in zip(spans, spans[1:])):
                     raise ValueError("overlapping saved sentence source spans")
             self._chunks = tuple(restored)
+            self._chunks_by_id = {c.chunk_id: c for c in restored}
             self._dimension = dimension
             # 한 발화가 여러 청크로 분할되었다면 일부만 저장됐을 수 있다.
             # 여러 발화를 묶은 청크는 각각 완전한 발화를 포함한다.
@@ -304,6 +379,7 @@ class HybridRAGIndex(SentenceChunking):
             passage_updates[chunk_id] = passages
         with self._state_lock:
             self._chunks += tuple(records)
+            self._chunks_by_id.update((c.chunk_id, c) for c in records)
             self._pending = remaining
             self._sequence = sequence
             self._passages.update(passage_updates)
@@ -416,33 +492,19 @@ class HybridRAGIndex(SentenceChunking):
             frequencies = np.asarray([f for _, f in entries], dtype=np.float64)
             idf = math.log(1 + (len(passages) - len(entries) + 0.5) / (len(entries) + 0.5))
             # [설정] k1+1: 2.5 (위 k1을 바꾸면 함께 조정해야 함); IDF의 0.5는 표준 보정값.
-            weighted[term] = (positions, idf * frequencies * 2.5 / (frequencies + normalization[positions]))
+            weights = idf * frequencies * 2.5 / (frequencies + normalization[positions])
+            positions.setflags(write=False)
+            weights.setflags(write=False)
+            weighted[term] = (positions, weights)
         owners = np.asarray([i for i, _, _ in passages], dtype=np.intp)
         matrix = np.asarray([v for _, _, v in passages], dtype=np.float64)
-        corpus = (owners, matrix, weighted)
+        owners.setflags(write=False)
+        matrix.setflags(write=False)
+        corpus = (owners, matrix, MappingProxyType(weighted))
         with self._state_lock:
             if self._generation == generation:
                 self._search_corpus = (key, corpus)
         return corpus
-
-    # [내부] 역색인과 행렬로 부모 청크별 BM25·코사인 최고 점수를 계산한다.
-    def _rank_candidates(self, corpus, vector, terms, chunk_count):
-        owners, matrix, weighted = corpus
-        keyword_scores = np.zeros(len(owners), dtype=np.float64)
-        for term in terms:
-            posting = weighted.get(term)
-            if posting is not None:
-                positions, scores = posting
-                keyword_scores[positions] += scores
-        # [외부(NumPy)] 전 구간 코사인 유사도와 부모별 최댓값을 행렬 단위로 계산한다.
-        cosine = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float64))
-        keyword_best = np.zeros(chunk_count, dtype=np.float64)
-        semantic_best = np.zeros(chunk_count, dtype=np.float64)
-        np.maximum.at(keyword_best, owners, keyword_scores)
-        np.maximum.at(semantic_best, owners, cosine)
-        # [설정] min_score: 0 (양수인 BM25·코사인 점수만 RRF 후보에 포함; 최종 관련성 필터는 아님).
-        return ({int(i): float(keyword_best[i]) for i in np.flatnonzero(keyword_best > 0)},
-                {int(i): float(semantic_best[i]) for i in np.flatnonzero(semantic_best > 0)})
 
     # [내부] 최근 질문 벡터를 세션별 최대 128개까지 보관한다.
     def _remember_query(self, generation, query, vector):
@@ -525,10 +587,7 @@ class HybridRAGIndex(SentenceChunking):
                 vector = prepared_query
             if vector is None:
                 # [다른 파일 / 기본 구현] index.HybridRAGIndex.search → embeddings.SentenceTransformerEmbedder.encode: 텍스트 대표 벡터 생성.
-                encoded = self._embedder.encode([query])
-                if len(encoded) != 1:
-                    raise ValueError("embedder returned the wrong number of query vectors")
-                vector = unit_vector(encoded[0])
+                vector = _encode_query(self._embedder.encode, query)
             if len(chunks[0].embedding) != len(vector):
                 raise ValueError("query embedding dimension mismatch")
             # [같은 파일] search → _remember_query: 같은 질문의 모델 실행을 줄인다.
@@ -537,29 +596,11 @@ class HybridRAGIndex(SentenceChunking):
         terms = set(self._tokenize(query))
         # [같은 파일] search → _prepare_search_corpus: 검색 범위의 역색인 및 벡터 행렬 준비(캐시).
         corpus = self._prepare_search_corpus(generation, chunks, passage_snapshot)
-        # [같은 파일] search → _rank_candidates: 빠른 BM25·코사인 점수 계산.
-        bm25_best, semantic_best = self._rank_candidates(corpus, vector, terms, len(chunks))
-        fused = Counter()
-        for ranking in (list(bm25_best.items()), list(semantic_best.items())):
-            ranking.sort(key=lambda pair: (-pair[1], chunks[pair[0]].chunk_id))
-            for rank, (i, _) in enumerate(ranking, 1):
-                fused[i] += 1 / (self._rrf_k + rank)
-        ordered = sorted(fused, key=lambda i: (-fused[i], chunks[i].chunk_id))
-        result_scores = fused
-        # [설정] rerank_candidates: 기본 10 (단, top_k가 더 크면 top_k개 후보를 평가).
-        if rerank and self._reranker is not None and ordered:
-            candidates = ordered[:max(top_k, self._rerank_candidates)]
-            # [다른 파일] index.search → reranker.KoReranker.score: RRF 상위 후보의 질문 관련성 재평가.
-            scores = tuple(float(s) for s in self._reranker.score(query, [chunks[i].text for i in candidates]))
-            if len(scores) != len(candidates) or not all(math.isfinite(s) for s in scores):
-                raise ValueError("reranker returned invalid candidate scores")
-            result_scores = dict(zip(candidates, scores))
-            ordered = sorted(candidates, key=lambda i: (-result_scores[i], -fused[i], chunks[i].chunk_id))
-        winners = ordered[:top_k]
-        # [다른 파일] index.HybridRAGIndex.search → contracts.RAGSearchHit(): 검색 결과·점수·출처 묶기.
-        return tuple(RAGSearchHit(c.session_id, c.chunk_id, c.start_ms, c.end_ms,
-                                  c.text, c.segment_ids, result_scores[i])
-                     for i in winners for c in (chunks[i],))
+        return _rank_hits(
+            chunks, corpus, query, vector, terms, top_k, rrf_k=self._rrf_k,
+            rerank_candidates=self._rerank_candidates,
+            score=self._reranker.score if rerank and self._reranker is not None else None,
+        )
 
     # [외부 호출] 미확정 버퍼가 없는지 확인한 뒤 메모리 인덱스와 세션 상태를 정리한다.
     def stop(self) -> None:
@@ -568,6 +609,7 @@ class HybridRAGIndex(SentenceChunking):
                 raise RuntimeError("flush_pending and persist returned chunks before stop")
             self._session = None
             self._chunks = ()
+            self._chunks_by_id = {}
             self._seen = set()
             self._restored_single = {}
             self._restored_spans = {}
@@ -577,3 +619,41 @@ class HybridRAGIndex(SentenceChunking):
             self._query_vectors.clear()
             self._tokenize.cache_clear()
             self._generation += 1
+
+
+def _rank_candidates(corpus, vector, terms, chunk_count):
+    owners, matrix, weighted = corpus
+    keyword_scores = np.zeros(len(owners), dtype=np.float64)
+    for term in terms:
+        posting = weighted.get(term)
+        if posting is not None:
+            positions, scores = posting
+            keyword_scores[positions] += scores
+    cosine = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float64))
+    keyword_best = np.zeros(chunk_count, dtype=np.float64)
+    semantic_best = np.zeros(chunk_count, dtype=np.float64)
+    np.maximum.at(keyword_best, owners, keyword_scores)
+    np.maximum.at(semantic_best, owners, cosine)
+    return ({int(i): float(keyword_best[i]) for i in np.flatnonzero(keyword_best > 0)},
+            {int(i): float(semantic_best[i]) for i in np.flatnonzero(semantic_best > 0)})
+
+
+def _rank_hits(chunks, corpus, query, vector, terms, top_k, *, rrf_k, rerank_candidates, score):
+    bm25_best, semantic_best = _rank_candidates(corpus, vector, terms, len(chunks))
+    fused = Counter()
+    for ranking in (list(bm25_best.items()), list(semantic_best.items())):
+        ranking.sort(key=lambda pair: (-pair[1], chunks[pair[0]].chunk_id))
+        for rank, (i, _) in enumerate(ranking, 1):
+            fused[i] += 1 / (rrf_k + rank)
+    ordered = sorted(fused, key=lambda i: (-fused[i], chunks[i].chunk_id))
+    result_scores = fused
+    if score is not None and ordered:
+        candidates = ordered[:max(top_k, rerank_candidates)]
+        scores = tuple(float(s) for s in score(query, [chunks[i].text for i in candidates]))
+        if len(scores) != len(candidates) or not all(math.isfinite(s) for s in scores):
+            raise ValueError("reranker returned invalid candidate scores")
+        result_scores = dict(zip(candidates, scores))
+        ordered = sorted(candidates, key=lambda i: (-result_scores[i], -fused[i], chunks[i].chunk_id))
+    return tuple(RAGSearchHit(c.session_id, c.chunk_id, c.start_ms, c.end_ms,
+                              c.text, c.segment_ids, result_scores[i])
+                 for i in ordered[:top_k] for c in (chunks[i],))

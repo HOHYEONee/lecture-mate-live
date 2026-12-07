@@ -55,7 +55,7 @@ class Prepared:
 
 
 def prepare(condition: str, snapshot: Snapshot, qid: str, text: str, folder: Path,
-            settings: dict, history=(), rag_template=None) -> Prepared:
+            settings: dict, history=(), rag_search=None) -> Prepared:
     until = snapshot.session_ns // 1_000_000
     request = QuestionRequest(snapshot.session_id, qid, text, until, until, submitted_ns=snapshot.session_ns)
     style = settings["prompt_style"]
@@ -74,18 +74,14 @@ def prepare(condition: str, snapshot: Snapshot, qid: str, text: str, folder: Pat
         view = snapshot.view(frames=full, transcripts=True, history=history if full else ())
         intent = classify(text)
         uses_rag = intent in RAG_TYPES or not full and intent == QuestionType.OVERVIEW
-        if uses_rag and rag_template is not None:
-            rag = TracedSearch(rag_template.frozen_search_index(snapshot.session_id, snapshot.chunks))
-        try:
-            if full:
-                request = replace(request, submit_frame=snapshot.submit_frame)
-                selection = select(request, intent, view, rag, max_frames=settings["max_frames"],
-                                   recent_window_ms=settings["transcript_window_ms"])
-            else:
-                selection = select_text(request, intent, view, rag, uses_rag)
-        finally:
-            if rag is not None:
-                rag.index.stop()
+        if uses_rag and rag_search is not None:
+            rag = TracedSearch(rag_search)
+        if full:
+            request = replace(request, submit_frame=snapshot.submit_frame)
+            selection = select(request, intent, view, rag, max_frames=settings["max_frames"],
+                               recent_window_ms=settings["transcript_window_ms"])
+        else:
+            selection = select_text(request, intent, view, rag, uses_rag)
     else:
         raise ValueError(f"unknown evaluation condition: {condition}")
     if condition in {"a", "b", "c"}:

@@ -53,6 +53,10 @@ class SentenceTransformerEmbedder:
         self._revision = revision
         self._model = None
 
+    @property
+    def device(self):
+        return self._device
+
     # [내부 / 외부(sentence_transformers.SentenceTransformer)] 로컬 임베딩 모델을 준비하며 없으면 캐시에 내려받는다.
     def prepare(self):
         if self._model is None:
