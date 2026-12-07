@@ -4,27 +4,31 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
+from datetime import datetime
+from math import ceil
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QByteArray, QSettings, QTimer, Qt, QSize, Slot
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextCursor
+from PySide6.QtCore import QByteArray, QPoint, QSettings, QTimer, Qt, QSize, Signal, Slot
+from PySide6.QtGui import (
+    QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap, QTextBlock, QTextBlockFormat, QTextCursor,
+    QTextDocument, QTextOption,
+)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QFrame,
     QLabel,
     QHBoxLayout,
-    QLabel,
-    QLineEdit,
     QMainWindow,
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QInputDialog,
     QMessageBox,
     QPushButton,
     QSplitter,
     QTextBrowser,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -40,55 +44,119 @@ from interface_spec.contracts import (
 
 from .controller import DesktopController
 from .region_selector import RegionSelector
-from .settings import save_openai_api_key
+from .tutorial import TutorialDialog
+
+
+CHAT_FONT_FAMILY = "Malgun Gothic"
+CHAT_FONT_SIZE = 15
+USER_BUBBLE_FONT_SIZE = 14
+CHAT_MESSAGE_GAP = 22
+USER_BUBBLE_LINE_HEIGHT = 135
 
 
 class ConversationView(QTextBrowser):
     """Rich text browser that renders locally without a Chromium subprocess."""
 
+    BUBBLE_RIGHT_MARGIN = 16
     source_markdown = ""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._user_bubbles: list[tuple[int, QLabel]] = []
+        self._user_bubbles: list[tuple[QTextBlock, RoundedUserBubble]] = []
+        self._bubble_layout_width = -1
+        self._bubble_layout_timer = QTimer(self)
+        self._bubble_layout_timer.setSingleShot(True)
+        self._bubble_layout_timer.timeout.connect(self._layout_user_bubbles)
+        self._restoring_scroll = False
+
+    @contextmanager
+    def keep_scroll(self, *, bottom: bool = False, follow_output: bool = False, reflow: bool = False):
+        if self._restoring_scroll:
+            yield
+            return
+        scrollbar = self.verticalScrollBar()
+        value = scrollbar.value()
+        bottom = bottom or (follow_output and value >= scrollbar.maximum() - 2)
+        anchor = self.cursorForPosition(QPoint(0, 0)) if reflow and not bottom else None
+        anchor_y = self.cursorRect(anchor).top() if anchor is not None else 0
+        self._restoring_scroll = True
+        try:
+            yield
+        finally:
+            try:
+                if bottom:
+                    scrollbar.setValue(scrollbar.maximum())
+                elif anchor is not None:
+                    scrollbar.setValue(scrollbar.value() + self.cursorRect(anchor).top() - anchor_y)
+                else:
+                    scrollbar.setValue(value)
+            finally:
+                self._restoring_scroll = False
 
     def setHtml(self, text: str) -> None:
-        for _position, label in self._user_bubbles:
+        for _block, label in self._user_bubbles:
+            label.hide()
             label.deleteLater()
         self._user_bubbles.clear()
-        bubble_contents = re.findall(
-            r'<span class="clueUserMessage"[^>]*>(.*?)</span>', text, flags=re.S
-        )
         super().setHtml(text)
-        search_position = 0
-        import html
-        for content in bubble_contents:
-            plain = html.unescape(re.sub(r"<br\s*/?>", "\n", content, flags=re.I))
-            plain = re.sub(r"<[^>]+>", "", plain)
-            first_line = plain.splitlines()[0] if plain.splitlines() else plain
-            cursor = QTextCursor(self.document())
-            cursor.setPosition(search_position)
-            cursor = self.document().find(first_line, cursor)
-            if cursor.isNull():
-                continue
-            position = cursor.selectionStart()
-            search_position = max(cursor.selectionEnd(), position + 1)
-            label = RoundedUserBubble(plain, self.viewport())
-            label.setMaximumWidth(max(160, int(self.viewport().width() * 0.78)))
-            label.adjustSize()
-            label.show()
-            self._user_bubbles.append((position, label))
-        QTimer.singleShot(0, self._position_user_bubbles)
+        block = self.document().begin()
+        while block.isValid():
+            first = block.begin()
+            if not first.atEnd() and "clue-user-message" in first.fragment().charFormat().anchorNames():
+                label = RoundedUserBubble(block.text().replace("\u2028", "\n"), self.viewport())
+                self._user_bubbles.append((block, label))
+            block = block.next()
+        if self._user_bubbles:
+            self._bubble_layout_width = -1
+            self._fit_user_bubbles()
+            self._position_user_bubbles()
+
+    def _layout_user_bubbles(self) -> None:
+        if not self._user_bubbles:
+            return
+        with self.keep_scroll(follow_output=True, reflow=True):
+            self._fit_user_bubbles()
+        self._position_user_bubbles()
+
+    def _fit_user_bubbles(self) -> None:
+        viewport_width = self.viewport().width()
+        if self._bubble_layout_width != viewport_width:
+            self._bubble_layout_width = viewport_width
+            for block, label in self._user_bubbles:
+                label.fit_width(max(1, int(viewport_width * 0.83)))
+                # The hidden text keeps the transcript searchable. Reserve the
+                # visible bubble's height plus the same gap used before a question.
+                cursor = QTextCursor(block)
+                fmt = cursor.blockFormat()
+                document_layout = self.document().documentLayout()
+                previous = block.previous()
+                if previous.isValid():
+                    previous_cursor = QTextCursor(previous)
+                    previous_cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+                    previous_format = previous_cursor.blockFormat()
+                    trailing_space = 0
+                    if previous_format.lineHeightType() == QTextBlockFormat.LineHeightTypes.ProportionalHeight.value:
+                        line_height = self.cursorRect(previous_cursor).height()
+                        trailing_space = line_height * (previous_format.lineHeight() / 100 - 1)
+                    top_margin = max(0, CHAT_MESSAGE_GAP - trailing_space)
+                    if previous_format.bottomMargin() > top_margin:
+                        previous_format.setBottomMargin(top_margin)
+                        previous_cursor.setBlockFormat(previous_format)
+                    fmt.setTopMargin(top_margin)
+                text_height = document_layout.blockBoundingRect(block).height()
+                fmt.setBottomMargin(max(0, label.height() - text_height + CHAT_MESSAGE_GAP))
+                cursor.setBlockFormat(fmt)
 
     def _position_user_bubbles(self) -> None:
-        for position, label in self._user_bubbles:
-            cursor = QTextCursor(self.document())
-            cursor.setPosition(min(position, self.document().characterCount() - 1))
-            rect = self.cursorRect(cursor)
-            label.setMaximumWidth(max(160, int(self.viewport().width() * 0.78)))
-            label.adjustSize()
-            x = max(8, self.viewport().width() - label.width() - 12)
-            y = rect.top() - 6
+        viewport_width = self.viewport().width()
+        if self._user_bubbles and self._bubble_layout_width != viewport_width:
+            self._bubble_layout_timer.start(0)
+            return
+
+        for block, label in self._user_bubbles:
+            rect = self.cursorRect(QTextCursor(block))
+            x = max(0, viewport_width - label.width() - self.BUBBLE_RIGHT_MARGIN)
+            y = rect.top()
             visible = y + label.height() > 0 and y < self.viewport().height()
             label.move(x, y)
             label.setVisible(visible)
@@ -96,7 +164,8 @@ class ConversationView(QTextBrowser):
                 label.raise_()
 
     def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+        with self.keep_scroll(follow_output=True, reflow=True):
+            super().resizeEvent(event)
         self._position_user_bubbles()
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:
@@ -114,28 +183,99 @@ class ConversationView(QTextBrowser):
         return visible + (" " + math_source if math_source else "")
 
 
-class RoundedUserBubble(QLabel):
+class RoundedUserBubble(QFrame):
     """Selectable user message painted over a true rounded background."""
 
+    HORIZONTAL_PADDING = 20
+    VERTICAL_PADDING = 15
+
     def __init__(self, text: str, parent=None) -> None:
-        super().__init__(text, parent)
+        super().__init__(parent)
         self.setObjectName("userBubble")
-        self.setWordWrap(True)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet("QLabel#userBubble { color:#20242b; padding:10px 16px; }")
+        self.editor = QTextEdit()
+        self.editor.setReadOnly(True)
+        self.editor.setFrameShape(QFrame.Shape.NoFrame)
+        self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.editor.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+        self.editor.setStyleSheet(
+            f"QTextEdit {{ background:transparent; color:#20242b; font:{USER_BUBBLE_FONT_SIZE}px '{CHAT_FONT_FAMILY}'; }}"
+            "QTextEdit > QWidget { background:transparent; }"
+        )
+        self.editor.document().setDocumentMargin(0)
+        self.editor.setPlainText(text)
+        self._space_lines(self.editor.document())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(self.HORIZONTAL_PADDING, self.VERTICAL_PADDING,
+                                  self.HORIZONTAL_PADDING, self.VERTICAL_PADDING)
+        layout.addWidget(self.editor)
+
+    @staticmethod
+    def _space_lines(document: QTextDocument) -> None:
+        cursor = QTextCursor(document)
+        cursor.select(QTextCursor.SelectionType.Document)
+        fmt = QTextBlockFormat()
+        fmt.setLineHeight(USER_BUBBLE_LINE_HEIGHT, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        cursor.mergeBlockFormat(fmt)
+
+    def fit_width(self, maximum: int) -> None:
+        self.editor.ensurePolished()
+        measurement = QTextDocument()
+        measurement.setDocumentMargin(0)
+        measurement.setDefaultTextOption(self.editor.document().defaultTextOption())
+        measurement.setDefaultFont(self.editor.font())
+        measurement.setPlainText(self.editor.toPlainText())
+        self._space_lines(measurement)
+        natural_width = ceil(measurement.idealWidth()) + 2 * self.HORIZONTAL_PADDING + 4
+        width = min(maximum, natural_width)
+        measurement.setTextWidth(max(1, width - 2 * self.HORIZONTAL_PADDING))
+        self.resize(width, ceil(measurement.size().height()) + 2 * self.VERTICAL_PADDING)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#f1f3f5"))
-        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 22, 22)
-        painter.setPen(QColor("#20242b"))
-        painter.setFont(self.font())
-        text_rect = self.rect().adjusted(16, 10, -16, -10)
-        flags = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
-        painter.drawText(text_rect, flags, self.text())
+        painter.drawRoundedRect(self.rect(), 22, 22)
+
+
+class QuestionInput(QTextEdit):
+    submitted = Signal()
+
+    MIN_HEIGHT = 58
+    MAX_HEIGHT = 144
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("questionInput")
+        self.setAcceptRichText(False)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        self.setFixedHeight(self.MIN_HEIGHT)
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit_height)
+        self.document().documentLayout().documentSizeChanged.connect(self._schedule_fit)
+
+    @Slot()
+    def _schedule_fit(self) -> None:
+        self._fit_timer.start(0)
+
+    def _fit_height(self) -> None:
+        padding = self.height() - self.viewport().height()
+        height = ceil(self.document().size().height()) + padding
+        self.setFixedHeight(max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, height)))
+        self.ensureCursorVisible()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+            event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+        ):
+            self.submitted.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -152,16 +292,13 @@ class MainWindow(QMainWindow):
         self._answer_render_end: int | None = None
         self._answer_status_range: tuple[int, int] | None = None
         self._conversation_markdown = ""
-        self._tutorial_panel: QWidget | None = None
-        self._tutorial_target: QWidget | None = None
+        self._has_started_session = False
         self._busy = False
         self._frame_preview_path: Path | None = None
         self._frame_pixmap = QPixmap()
         self._chat_only = False
         self._regular_size = self.size()
         self._regular_minimum_size = (900, 600)
-        self._scroll_restore_value = 0
-        self._scroll_follow_output = True
         self._capture_window: tuple[int, str] | None = None
         self._capture_aspect_ratio: float | None = None
 
@@ -197,8 +334,8 @@ class MainWindow(QMainWindow):
             QPushButton#sendCircle[busy="true"]:hover:enabled { background: #cc3f3f; }
             QPushButton#copyButton { color: #77808c; font-size: 12px; }
             QPushButton:disabled { color: #b7bdc7; background: transparent; }
-            QLineEdit { background: white; border: 1px solid #e2e5e9; border-radius: 20px; padding: 11px 15px; selection-background-color: #dce6ff; }
-            QLineEdit:focus { border-color: #b6c8f4; }
+            QTextEdit#questionInput { background: white; border: 1px solid #e2e5e9; border-radius: 20px; padding: 11px 15px; selection-background-color: #dce6ff; }
+            QTextEdit#questionInput:focus { border-color: #b6c8f4; }
             QTextBrowser { background: white; border: none; padding: 6px 2px; selection-background-color: #dce6ff; }
             QLabel#lecturePreview { background: #f6f7f8; color: #87909c; border-radius: 14px; padding: 20px; }
             """
@@ -264,8 +401,7 @@ class MainWindow(QMainWindow):
         answer_tools_row.addWidget(self.copy_button)
         right_layout.addLayout(answer_tools_row)
         question_row = QHBoxLayout()
-        self.question_input = QLineEdit()
-        self.question_input.setMinimumHeight(58)
+        self.question_input = QuestionInput()
         self.question_input.setPlaceholderText("강의 내용에 대해 질문해 보세요…")
         self.send_button = QPushButton("전송")
         self.send_button.setObjectName("sendCircle")
@@ -322,10 +458,11 @@ class MainWindow(QMainWindow):
         self.session_button.setToolTip("시작")
         self._set_icon_button(self.session_button, "play")
         self._set_icon_button(self.stop_button, "square")
-        self.settings_button = QPushButton()
-        self.settings_button.setToolTip("설정 보기")
-        self._set_icon_button(self.settings_button, "settings")
-        self.settings_button.clicked.connect(self._show_settings)
+        self.info_button = QPushButton()
+        self.info_button.setToolTip("사용 안내")
+        self.info_button.setAccessibleName("사용 안내")
+        self._set_icon_button(self.info_button, "info")
+        self.info_button.clicked.connect(self._show_tutorial)
         self.mic_button = QPushButton()
         self.mic_button.setToolTip("오디오 입력 상태")
         self._set_icon_button(self.mic_button, "mic")
@@ -353,7 +490,7 @@ class MainWindow(QMainWindow):
         actions_row.addWidget(self.session_button)
         actions_row.addWidget(self.stop_button)
         actions_row.addWidget(self.mic_button)
-        actions_row.addWidget(self.settings_button)
+        actions_row.addWidget(self.info_button)
         actions_row.addStretch(1)
         actions_row.addWidget(self.mode_button)
         toolbar.addLayout(runtime_row)
@@ -369,8 +506,8 @@ class MainWindow(QMainWindow):
         self.session_button.clicked.connect(self._toggle_session)
         self.stop_button.clicked.connect(self._stop)
         self.send_button.clicked.connect(self._send_or_cancel)
-        self.question_input.textEdited.connect(self._begin_question_draft)
-        self.question_input.returnPressed.connect(self._submit_question)
+        self.question_input.textChanged.connect(self._begin_question_draft)
+        self.question_input.submitted.connect(self._submit_question)
         controller.state_changed.connect(self._set_state)
         controller.busy_changed.connect(self._set_busy)
         controller.model_status_changed.connect(self._show_model_status)
@@ -387,9 +524,6 @@ class MainWindow(QMainWindow):
         self._frame_timer.setInterval(750)
         self._frame_timer.timeout.connect(self._refresh_preview)
         self._frame_timer.start()
-        self._scroll_restore_timer = QTimer(self)
-        self._scroll_restore_timer.setSingleShot(True)
-        self._scroll_restore_timer.timeout.connect(self._restore_conversation_scroll)
         self._stream_render_timer = QTimer(self)
         self._stream_render_timer.setSingleShot(True)
         self._stream_render_timer.setInterval(80)
@@ -484,15 +618,15 @@ class MainWindow(QMainWindow):
             self._show_error(str(exc))
 
     @Slot()
-    def _begin_question_draft(self, text: str) -> None:
-        if not text.strip():
+    def _begin_question_draft(self) -> None:
+        if not self.question_input.toPlainText().strip():
             if self._draft_id is not None:
                 self.controller.discard_question_draft(self._draft_id)
                 self._draft_id = None
             return
         if self._draft_id is not None:
             return
-        if self.controller.state != SessionState.RUNNING:
+        if self.controller.state != SessionState.RUNNING or self.controller.needs_openai_api_key:
             return
         try:
             self._draft_id = self.controller.begin_question()
@@ -501,10 +635,11 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _submit_question(self) -> None:
-        text = self.question_input.text().strip()
+        text = self.question_input.toPlainText().strip()
         if not text or self._awaiting_question_id is not None:
             return
-        if self.controller.needs_openai_api_key and not self._edit_openai_api_key():
+        if self.controller.needs_openai_api_key:
+            self._show_runtime_notice("실제 질의응답을 사용하려면 로컬 .env에 OPENAI_API_KEY를 설정한 뒤 앱을 다시 실행하세요.")
             return
         try:
             if self._draft_id is None:
@@ -518,12 +653,9 @@ class MainWindow(QMainWindow):
         self._awaiting_question_id = question_id
         self._answer_text = ""
         self.copy_button.setEnabled(False)
-        self._append_text(f"\n\n**YOU:** {text}\n\n**CLUE:**\u00a0")
-        self._insert_answer_status()
-        self._scroll_follow_output = True
-        scrollbar = self.conversation.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
-        self._scroll_restore_timer.start(35)
+        with self.conversation.keep_scroll(bottom=True):
+            self._append_text(f"\n\n**YOU:** {text}\n\n**CLUE:**\u00a0")
+            self._insert_answer_status()
         self.question_input.clear()
         self._set_question_busy(True)
 
@@ -575,6 +707,9 @@ class MainWindow(QMainWindow):
             self._set_question_busy(False)
         elif isinstance(event, AnswerCancelled):
             self._stream_render_timer.stop()
+            if event.partial_answer.startswith(self._answer_text):
+                self._conversation_markdown += event.partial_answer[len(self._answer_text):]
+                self._answer_text = event.partial_answer
             if self._answer_text:
                 self._render_streaming_answer(final=True)
             self._append_text("\n\n응답이 취소되었습니다.\n")
@@ -594,14 +729,11 @@ class MainWindow(QMainWindow):
             self._awaiting_question_id = None
             self._set_question_busy(False)
 
-    def _append_text(self, text: str) -> None:
-        scrollbar = self.conversation.verticalScrollBar()
-        self._scroll_restore_value = scrollbar.value()
-        self._scroll_follow_output = scrollbar.value() >= scrollbar.maximum() - 2
+    def _append_text(self, text: str, *, scroll_to_bottom: bool = False) -> None:
         self._conversation_markdown += text
         self.conversation.source_markdown = self._conversation_markdown
-        self.conversation.setHtml(self._render_conversation(self._conversation_markdown))
-        self._scroll_restore_timer.start(35)
+        with self.conversation.keep_scroll(bottom=scroll_to_bottom):
+            self.conversation.setHtml(self._render_conversation(self._conversation_markdown))
 
     def _insert_answer_status(self) -> None:
         self._last_rendered_answer: tuple[str, bool] | None = None
@@ -649,29 +781,19 @@ class MainWindow(QMainWindow):
                 "</body>", '<p><span style="color:#9aa8b9"><i>수식 생성 중…</i></span></p></body>'
             )
 
-        scrollbar = self.conversation.verticalScrollBar()
-        old_value = scrollbar.value()
-        follow_output = old_value >= scrollbar.maximum() - 2
-        cursor = QTextCursor(self.conversation.document())
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        cursor.beginEditBlock()
-        cursor.removeSelectedText()
-        cursor.insertHtml(fragment)
-        cursor.endEditBlock()
+        with self.conversation.keep_scroll(follow_output=True):
+            cursor = QTextCursor(self.conversation.document())
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.beginEditBlock()
+            cursor.removeSelectedText()
+            cursor.insertHtml(fragment)
+            cursor.endEditBlock()
         self._answer_render_end = cursor.position()
         self._answer_status_range = None
         self._last_rendered_answer = render_key
         render_ms = (perf_counter() - started) * 1000
         self._stream_render_timer.setInterval(max(80, min(240, int(render_ms * 3))))
-        scrollbar.setValue(scrollbar.maximum() if follow_output else min(old_value, scrollbar.maximum()))
-
-    def _restore_conversation_scroll(self) -> None:
-        scrollbar = self.conversation.verticalScrollBar()
-        if self._scroll_follow_output:
-            scrollbar.setValue(scrollbar.maximum())
-        else:
-            scrollbar.setValue(min(self._scroll_restore_value, scrollbar.maximum()))
 
     @staticmethod
     def _set_icon_button(button: QPushButton, name: str) -> None:
@@ -706,18 +828,28 @@ class MainWindow(QMainWindow):
         text = MainWindow._normalize_markdown(markdown)
         user_messages: list[tuple[str, str]] = []
         clue_headers: list[str] = []
+        session_dividers: list[str] = []
 
         def hold_user_message(match):
             key = f"CLUEUSERMESSAGE{len(user_messages)}TOKEN"
             content = html.escape(match.group(1).strip()).replace("\n", "<br>")
             bubble = (
-                '<p align="right" style="margin:8px 0 14px">'
-                f'<span class="clueUserMessage" style="color:#ffffff">{content}</span><br></p>'
+                f'<p align="right" style="margin:{CHAT_MESSAGE_GAP}px 0 0;line-height:100%">'
+                '<a name="clue-user-message"></a>'
+                f'<span style="color:transparent;font-size:1px">{content}</span></p>'
             )
             user_messages.append((key, bubble))
             return key + "\n\n**CLUE:**"
 
         text = re.sub(r"\*\*YOU:\*\*\s*(.*?)\n\n\*\*CLUE:\*\*", hold_user_message, text, flags=re.S)
+
+        def hold_session_divider(match):
+            key = f"CLUESESSIONDIVIDER{len(session_dividers)}TOKEN"
+            session_dividers.append(match.group(1))
+            return key
+
+        text = re.sub(r"^<!-- CLUE_CAPTURE_SESSION (\d{2}:\d{2}) -->$",
+                      hold_session_divider, text, flags=re.M)
 
         def hold_clue_header(_match):
             key = f"CLUEASSISTANTHEADER{len(clue_headers)}TOKEN"
@@ -745,17 +877,27 @@ class MainWindow(QMainWindow):
             rendered = "<pre>" + html.escape(text) + "</pre>"
         for key, value in user_messages:
             rendered = rendered.replace(f"<p>{key}</p>", value)
+        for index, time in enumerate(session_dividers):
+            rendered = rendered.replace(
+                f"<p>CLUESESSIONDIVIDER{index}TOKEN</p>",
+                '<hr style="height:1px;background-color:#e2e8f0">'
+                f'<p align="center" style="margin:6px 0 12px;color:#64748b;font-size:12px">'
+                f"새로운 캡처 세션 · {time}</p>",
+            )
         sparkles_uri = (Path(__file__).parent / "icons" / "sparkles.svg").resolve().as_uri()
         for key in clue_headers:
             rendered = rendered.replace(
                 f"<p>{key}",
-                f'<p style="margin:18px 0 10px"><img src="{sparkles_uri}" width="18" height="18" align="middle"> '
+                f'<p style="margin:0 0 10px"><img src="{sparkles_uri}" width="18" height="18" align="middle"> '
                 '<strong>CLUE</strong><br>',
             )
         for key, value in formulas:
             rendered = rendered.replace(key, value)
-        return """<!doctype html><html><head><meta charset='utf-8'>
-        <style>body{font:15px 'Malgun Gothic',sans-serif;color:#20242b;background:#fff;margin:12px 16px;line-height:1.7}
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'><style>"
+            f"body{{font:{CHAT_FONT_SIZE}px '{CHAT_FONT_FAMILY}',sans-serif;"
+            "color:#20242b;background:#fff;margin:12px 16px;line-height:1.7}"
+            """
         p{margin:0 0 12px}h1,h2,h3,h4{line-height:1.35;margin:20px 0 10px;color:#20242b}ul,ol{margin:6px 0 14px;padding-left:26px}
         table.markdownTable{border-collapse:collapse;margin:12px 0;width:100%}.markdownTable th,.markdownTable td{border:1px solid #e5e7eb;padding:7px 9px;text-align:left}.markdownTable th{background:#f7f8fa;font-weight:600}
         pre{background:#f6f7f8;border-radius:8px;padding:12px;white-space:pre-wrap}code{background:#f2f4f7;border-radius:4px;padding:2px 5px}blockquote{border-left:3px solid #cad6e8;padding-left:12px;color:#52647c;margin-left:0}
@@ -763,6 +905,7 @@ class MainWindow(QMainWindow):
         .frac{display:inline-table;vertical-align:middle;text-align:center;line-height:1.15;margin:0 2px;border-collapse:collapse}.frac td:first-child{border-bottom:1px solid;padding:0 3px 2px}.frac td:last-child{padding:2px 3px 0}
         sup,sub{font-size:.75em;line-height:0} </style>
         </head><body>""" + rendered + "</body></html>"
+        )
 
     @staticmethod
     def _latex_html(source: str, display: bool) -> str:
@@ -797,17 +940,18 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _toggle_chat_only(self) -> None:
-        self._chat_only = not self._chat_only
-        if self._chat_only:
-            self._regular_size = self.size()
-            self._regular_minimum_size = (self.minimumWidth(), self.minimumHeight())
-            self.setMinimumSize(620, 480)
-            self.resize(650, min(700, self.height()))
-        else:
-            self.setMinimumSize(*self._regular_minimum_size)
-            self.resize(self._regular_size)
-        self.left_panel.setVisible(not self._chat_only)
-        self.splitter.setSizes([0, 1] if self._chat_only else [3, 2])
+        with self.conversation.keep_scroll(follow_output=True, reflow=True):
+            self._chat_only = not self._chat_only
+            if self._chat_only:
+                self._regular_size = self.size()
+                self._regular_minimum_size = (self.minimumWidth(), self.minimumHeight())
+                self.setMinimumSize(620, 480)
+                self.resize(650, min(700, self.height()))
+            else:
+                self.setMinimumSize(*self._regular_minimum_size)
+                self.resize(self._regular_size)
+            self.left_panel.setVisible(not self._chat_only)
+            self.splitter.setSizes([0, 1] if self._chat_only else [3, 2])
         self._set_icon_button(self.mode_button, "panel-left-close")
         self.mode_button.setToolTip("좌우 화면으로 복원" if self._chat_only else "채팅 전용 창으로 전환")
 
@@ -856,45 +1000,9 @@ class MainWindow(QMainWindow):
         self._capture_aspect_ratio = None
         self.region_label.setText(f"창: {self._capture_window[1]}")
 
-    @Slot()
-    def _show_settings(self) -> None:
-        audio = "켜짐" if bool(getattr(self.controller, "audio_enabled", False)) else "꺼짐"
-        capture = "프로그램 창" if self._capture_window else "화면 영역"
-        if self.controller.uses_real_qa:
-            qa = "API 키 필요" if self.controller.needs_openai_api_key else "실제 GPT 사용"
-        else:
-            qa = "테스트 답변"
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("CLUE 설정")
-        dialog.setText(f"캡처 방식: {capture}\n오디오 입력: {audio}\n질의응답: {qa}")
-        key_button = dialog.addButton("OpenAI API 키 설정", QMessageBox.ButtonRole.ActionRole)
-        key_button.setEnabled(self._awaiting_question_id is None)
-        tutorial = dialog.addButton("사용법 보기", QMessageBox.ButtonRole.HelpRole)
-        dialog.addButton(QMessageBox.StandardButton.Close)
-        dialog.exec()
-        if dialog.clickedButton() is key_button:
-            self._edit_openai_api_key()
-        elif dialog.clickedButton() is tutorial:
-            self._show_tutorial()
-
-    def _edit_openai_api_key(self) -> bool:
-        key, accepted = QInputDialog.getText(
-            self, "OpenAI API 키", "이 PC에서 사용할 API 키를 입력하세요.",
-            QLineEdit.EchoMode.Password,
-        )
-        if not accepted:
-            return False
-        try:
-            save_openai_api_key(key)
-        except (OSError, ValueError) as exc:
-            self._show_error(str(exc))
-            return False
-        self._show_runtime_notice("OpenAI API 키를 이 PC에 저장했습니다.")
-        return True
-
     def show_first_run_tutorial(self) -> None:
         settings = QSettings("CLUE", "LectureMate")
-        if settings.value("tutorial/version", 0, int) >= 2:
+        if settings.value("tutorial/version", 0, int) > 0:
             return
 
         dialog = QMessageBox(self)
@@ -907,76 +1015,16 @@ class MainWindow(QMainWindow):
         dialog.setEscapeButton(skip)
 
         dialog.exec()
-        settings.setValue("tutorial/version", 2)
         if dialog.clickedButton() is show_tutorial:
             self._show_tutorial()
+        settings.setValue("tutorial/version", 2)
+        dialog.deleteLater()
 
+    @Slot()
     def _show_tutorial(self) -> None:
-        if self._tutorial_panel is not None:
-            return
-        if self._chat_only:
-            self._toggle_chat_only()
-        steps = (
-            (self.region_button_top, "강의 화면 영역을 선택하세요. 옆 버튼으로 특정 창을 선택할 수도 있습니다."),
-            (self.session_button, "녹화를 시작하세요. 모델 준비 중 요청하면 준비가 끝난 뒤 시작합니다."),
-            (self.question_input, "녹화 중 질문을 입력하고 전송하세요."),
-            (self.stop_button, "강의가 끝나면 녹화를 종료하세요."),
-        )
-        panel = QWidget(self)
-        panel.setObjectName("tutorialPanel")
-        self._tutorial_panel = panel
-        layout = QVBoxLayout(panel)
-        message = QLabel(panel)
-        message.setWordWrap(True)
-        layout.addWidget(message)
-        controls = QHBoxLayout()
-        layout.addLayout(controls)
-        previous = QPushButton("이전", panel)
-        next_button = QPushButton("다음", panel)
-        skip = QPushButton("건너뛰기", panel)
-        controls.addWidget(previous)
-        controls.addWidget(next_button)
-        controls.addWidget(skip)
-
-        step = 0
-        original_style = ""
-
-        def clear_highlight() -> None:
-            if self._tutorial_target is not None:
-                self._tutorial_target.setStyleSheet(original_style)
-                self._tutorial_target = None
-
-        def show_step() -> None:
-            nonlocal original_style
-            clear_highlight()
-            target, description = steps[step]
-            self._tutorial_target = target
-            original_style = target.styleSheet()
-            target.setStyleSheet(original_style + "\nQWidget { border: 2px solid #1769dc; border-radius: 5px; }")
-            message.setText(description)
-            previous.setEnabled(step > 0)
-            next_button.setText("완료" if step == len(steps) - 1 else "다음")
-
-        def finish() -> None:
-            clear_highlight()
-            self._tutorial_panel = None
-            panel.hide()
-            panel.deleteLater()
-
-        def advance(delta: int) -> None:
-            nonlocal step
-            step += delta
-            if step == len(steps):
-                finish()
-            else:
-                show_step()
-
-        previous.clicked.connect(lambda: advance(-1))
-        next_button.clicked.connect(lambda: advance(1))
-        skip.clicked.connect(finish)
-        self.centralWidget().layout().addWidget(panel)
-        show_step()
-        panel.show()
+        dialog = TutorialDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     @Slot(str)
     def _show_model_status(self, status: str) -> None:
@@ -991,7 +1039,7 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _set_question_busy(self, busy: bool) -> None:
-        self.question_input.setEnabled(not busy)
+        self.question_input.setEnabled(not busy and self.controller.state == SessionState.RUNNING)
         self.send_button.setEnabled(busy or self.controller.state == SessionState.RUNNING)
         self.send_button.setProperty("busy", busy)
         self.send_button.setToolTip("답변 중지" if busy else "질문 전송")
@@ -1008,8 +1056,13 @@ class MainWindow(QMainWindow):
             if self._draft_id is not None:
                 self.controller.discard_question_draft(self._draft_id)
                 self._draft_id = None
-            if self._awaiting_question_id is not None:
+            if state != SessionState.STOPPING and self._awaiting_question_id is not None:
                 self._stream_render_timer.stop()
+                if self._answer_text:
+                    self._render_streaming_answer(final=True)
+                    self._latest_answer = self._answer_text
+                    self.copy_button.setEnabled(True)
+                self._append_text("\n\n응답이 중단되었습니다.\n")
                 self._clear_answer_render_range()
                 self._awaiting_question_id = None
                 self._set_question_busy(False)
@@ -1035,6 +1088,14 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_operation_completed(self, operation: str) -> None:
+        if operation == "start" and self.controller.state == SessionState.RUNNING:
+            if self._has_started_session:
+                self._append_text(
+                    f"\n\n<!-- CLUE_CAPTURE_SESSION {datetime.now():%H:%M} -->\n\n",
+                    scroll_to_bottom=True,
+                )
+            self._has_started_session = True
+            return
         if operation != "stop":
             return
         self.controller.clear_capture_region()
@@ -1045,9 +1106,6 @@ class MainWindow(QMainWindow):
         self.preview.setPixmap(self._frame_pixmap)
         self.preview.setText("강의 화면 영역을 선택해 주세요")
         self.region_label.setText("선택된 영역 없음")
-        self._conversation_markdown = ""
-        self.conversation.source_markdown = ""
-        self.conversation.setHtml(self._render_conversation(""))
         self._stream_render_timer.stop()
         self._clear_answer_render_range()
         self.question_input.clear()

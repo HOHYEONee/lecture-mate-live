@@ -13,9 +13,10 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEventLoop, QPoint, QRect, QTimer, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QSettings, QTimer, Qt
+from PySide6.QtGui import QContextMenuEvent, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core import SessionManager
 from desktop_app.adapters import (
@@ -28,8 +29,9 @@ from desktop_app.adapters import (
 from desktop_app.controller import DesktopController
 from desktop_app.controller import default_controller
 from desktop_app.main import PrivateLogFormatter, load_project_environment
-from desktop_app.main_window import MainWindow
+from desktop_app.main_window import ConversationView, MainWindow
 from desktop_app.region_selector import RegionSelector
+from desktop_app.tutorial import TutorialDialog
 from interface_spec.contracts import (
     AnswerCancelled,
     AnswerDelta,
@@ -378,7 +380,8 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertIsNone(window._region)
         self.assertFalse(window.start_button.isEnabled())
         self.assertEqual(window.region_label.text(), "선택된 영역 없음")
-        self.assertEqual(window.conversation.toPlainText(), "")
+        self.assertIn("Explain this slide", window.conversation.toPlainText())
+        self.assertIn("AI answers are unavailable", window.conversation.toPlainText())
         self.assertEqual(window.elapsed_label.text(), "00:00:00")
 
     def test_region_selector_maps_logical_points_to_native_monitor_pixels(self) -> None:
@@ -462,14 +465,14 @@ class DesktopControllerTests(unittest.TestCase):
         self.addCleanup(window.close)
         controller.start_session(CaptureRegion(0, 0, 10, 10), "default")
         self.wait_operation(controller, "start")
-        window.question_input.setText("First")
+        window.question_input.setPlainText("First")
         window._submit_question()
         first = context.requests[-1]
         window._cancel_answer()
         self.assertEqual(context.cancelled_questions, [first.question_id])
         controller._on_answer_event(AnswerCancelled(first.session_id, first.question_id, "", 1))
 
-        window.question_input.setText("Second")
+        window.question_input.setPlainText("Second")
         window._submit_question()
         second = context.requests[-1]
         controller._on_answer_event(AnswerDelta(first.session_id, first.question_id, 1, "stale"))
@@ -495,36 +498,49 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertNotIn("test-value-abcdefgh", text)
         self.assertNotIn("auth-value", text)
 
-    def test_tutorial_navigation_highlight_and_first_run_preference(self) -> None:
+    def test_tutorial_completion_and_navigation_persist_across_windows(self) -> None:
         controller, *_ = self.make_controller()
         window = MainWindow(controller)
         self.addCleanup(window.close)
         window.show()
-        with patch("desktop_app.main_window.QSettings") as settings_factory:
-            settings = settings_factory.return_value
-            settings.value.return_value = 1
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "tutorial.ini")
 
-            def accept_prompt():
-                window.findChild(QMessageBox, "firstRunTutorialPrompt").defaultButton().click()
+            def local_settings(*_args):
+                return QSettings(path, QSettings.Format.IniFormat)
 
-            QTimer.singleShot(0, accept_prompt)
-            window.show_first_run_tutorial()
-            settings.setValue.assert_called_once_with("tutorial/version", 2)
-            panel = window._tutorial_panel
-            buttons = {button.text(): button for button in panel.findChildren(QPushButton)}
-            self.assertIs(window._tutorial_target, window.region_button_top)
-            buttons["다음"].click()
-            self.assertIs(window._tutorial_target, window.session_button)
-            window.resize(1000, 650)
-            buttons["이전"].click()
-            self.assertIs(window._tutorial_target, window.region_button_top)
-            buttons["건너뛰기"].click()
-            self.assertIsNone(window._tutorial_target)
-            settings.value.return_value = 2
-            window.show_first_run_tutorial()
-            self.assertIsNone(window._tutorial_panel)
-            window._show_tutorial()
-            self.assertIsNotNone(window._tutorial_panel)
+            def guide(dialog):
+                self.assertEqual(dialog.progress.maximum(), 6)
+                self.assertFalse(dialog.previous.isEnabled())
+                self.assertEqual(dialog.progress.value(), 1)
+                size = dialog.size()
+                dialog.next.click()
+                self.assertEqual(dialog.progress.value(), 2)
+                dialog.previous.click()
+                self.assertEqual(dialog.progress.value(), 1)
+                for step in range(2, 7):
+                    dialog.next.click()
+                    self.assertEqual(dialog.progress.value(), step)
+                    self.assertEqual(dialog.step_label.text(), f"STEP {step} / 6")
+                    self.assertEqual(dialog.size(), size)
+                self.assertEqual(dialog.next.text(), "시작하기")
+                dialog.next.click()
+                return dialog.result()
+
+            run_guide = Mock(side_effect=guide)
+            with (
+                patch("desktop_app.main_window.QSettings", side_effect=local_settings),
+                patch.object(TutorialDialog, "exec", lambda dialog: run_guide(dialog)),
+            ):
+                QTimer.singleShot(0, lambda: window.findChild(
+                    QMessageBox, "firstRunTutorialPrompt"
+                ).defaultButton().click())
+                window.show_first_run_tutorial()
+                self.assertEqual(local_settings().value("tutorial/version", 0, int), 2)
+                second_window = MainWindow(controller)
+                self.addCleanup(second_window.close)
+                second_window.show_first_run_tutorial()
+                run_guide.assert_called_once()
 
     def test_first_run_tutorial_can_be_declined(self) -> None:
         controller, *_ = self.make_controller()
@@ -540,8 +556,350 @@ class DesktopControllerTests(unittest.TestCase):
 
             QTimer.singleShot(0, decline_prompt)
             window.show_first_run_tutorial()
-            self.assertIsNone(window._tutorial_panel)
             settings.setValue.assert_called_once_with("tutorial/version", 2)
+
+    def test_tutorial_can_be_skipped_and_reopened_from_info_button(self) -> None:
+        controller, *_ = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        window.show()
+        run_guide = Mock(side_effect=lambda guide: guide.skip.click())
+        with (
+            patch("desktop_app.main_window.QSettings") as settings_factory,
+            patch.object(TutorialDialog, "exec", lambda dialog: run_guide(dialog)),
+        ):
+            settings = settings_factory.return_value
+            settings.value.return_value = 0
+            QTimer.singleShot(0, lambda: window.findChild(
+                QMessageBox, "firstRunTutorialPrompt"
+            ).defaultButton().click())
+            window.show_first_run_tutorial()
+            settings.setValue.assert_called_once_with("tutorial/version", 2)
+            settings.value.return_value = 2
+            window.show_first_run_tutorial()
+            run_guide.assert_called_once()
+            self.app.processEvents()
+
+            button = window.info_button
+            self.assertEqual(button.toolTip(), "사용 안내")
+            self.assertFalse(button.icon().isNull())
+            self.assertEqual(button.iconSize(), window.mode_button.iconSize())
+            with patch.object(QMessageBox, "exec") as extra_prompt:
+                for count, show in enumerate((window.showNormal, window.showFullScreen, window._toggle_chat_only), 2):
+                    show()
+                    self.app.processEvents()
+                    self.assertTrue(button.isVisible())
+                    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                    self.assertEqual(run_guide.call_count, count)
+                extra_prompt.assert_not_called()
+
+    def test_missing_key_keeps_capture_running_without_opening_key_dialog(self) -> None:
+        controller, _, _, context = self.make_controller()
+        controller.uses_real_qa = True
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            controller.start_session(CaptureRegion(0, 0, 640, 480), "default")
+            self.wait_operation(controller, "start")
+            window.question_input.setPlainText("What is shown?")
+            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+            self.assertIn("OPENAI_API_KEY", window.conversation.toPlainText())
+            self.assertEqual(window.question_input.toPlainText(), "What is shown?")
+            self.assertEqual(controller.state, SessionState.RUNNING)
+            self.assertEqual(context.requests, [])
+            self.assertIsNone(window._draft_id)
+            controller.stop_session()
+            self.wait_operation(controller, "stop")
+
+    def test_user_bubbles_fit_content_and_reflow_with_the_viewport(self) -> None:
+        view = ConversationView()
+        self.addCleanup(view.close)
+        view.resize(650, 480)
+        view.setHtml(MainWindow._render_conversation(
+            "**YOU:** 음 지금은 무슨 상황이야?\n\n**CLUE:** Short question\n\n"
+            "**YOU:** " + "A longer question that can wrap. " * 12 + "\n\n**CLUE:** An answer."
+        ))
+        view.show()
+        self.app.processEvents()
+
+        (short_block, short), (long_block, long) = view._user_bubbles
+        answer = short_block.next().begin()
+        while not answer.atEnd() and "Short question" not in answer.fragment().text():
+            answer += 1
+        self.assertFalse(answer.atEnd())
+        self.assertEqual(short.editor.font().pixelSize() + 1, answer.fragment().charFormat().font().pixelSize())
+        self.assertEqual(short.editor.font().weight(), answer.fragment().charFormat().font().weight())
+        self.assertEqual(short.editor.document().begin().layout().lineCount(), 1)
+        self.assertLess(short.width(), long.width())
+        self.assertEqual(short.geometry().right(), long.geometry().right())
+        wide_width, wide_height = long.width(), long.height()
+
+        view.resize(360, 480)
+        QTest.qWait(20)
+        self.assertLess(long.width(), wide_width)
+        self.assertGreater(long.height(), wide_height)
+        self.assertAlmostEqual(long.width() / view.viewport().width(), 0.83, places=2)
+        self.assertLess(long.geometry().bottom(), view.cursorRect(QTextCursor(long_block.next())).top())
+        self.assertEqual(short.editor.document().begin().layout().lineCount(), 1)
+
+        narrow_width = long.width()
+        view.showFullScreen()
+        QTest.qWait(20)
+        self.assertGreater(long.width(), narrow_width)
+        self.assertAlmostEqual(long.width() / view.viewport().width(), 0.83, places=2)
+
+    def test_user_bubble_drag_selection_copies_without_moving_chat(self) -> None:
+        view = ConversationView()
+        self.addCleanup(view.close)
+        view.resize(480, 300)
+        view.setHtml(MainWindow._render_conversation(
+            "**YOU:** Select this question\n\n**CLUE:** " + "A long answer.\n\n" * 40
+        ))
+        view.show()
+        self.app.processEvents()
+        _, bubble = view._user_bubbles[0]
+        editor = bubble.editor
+        viewport = editor.viewport()
+        before = bubble.geometry(), view.verticalScrollBar().value()
+        start = QPoint(1, viewport.height() // 2)
+        end = QPoint(viewport.width() - 1, start.y())
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, end)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+        self.assertEqual(editor.textCursor().selectedText(), "Select this question")
+
+        QTest.keyClick(editor, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(self.app.clipboard().text(), editor.textCursor().selectedText())
+        self.app.clipboard().clear()
+
+        def copy_from_menu():
+            menu = self.app.activePopupWidget()
+            if menu is not None:
+                copy = next((action for action in menu.actions()
+                             if action.text().replace("&", "").partition("\t")[0] == "Copy"), None)
+                if copy is not None:
+                    copy.trigger()
+                menu.close()
+
+        QTimer.singleShot(0, copy_from_menu)
+        self.app.sendEvent(viewport, QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, end, viewport.mapToGlobal(end)
+        ))
+        self.app.processEvents()
+        self.assertEqual(self.app.clipboard().text(), editor.textCursor().selectedText())
+        self.assertEqual((bubble.geometry(), view.verticalScrollBar().value()), before)
+
+    def test_chat_gap_matches_in_both_directions_after_resize(self) -> None:
+        view = ConversationView()
+        self.addCleanup(view.close)
+        view.resize(500, 480)
+        view.show()
+        view.setHtml(MainWindow._render_conversation(
+            "**YOU:** First question\n\n**CLUE:** First answer\n\nAnother paragraph.\n\n"
+            "**YOU:** " + "A question with several words. " * 12 + "\n\n**CLUE:** Final answer."
+        ))
+        for width in (500, 340):
+            view.resize(width, 480)
+            QTest.qWait(60)
+            block, bubble = view._user_bubbles[1]
+            previous = QTextCursor(block.previous())
+            previous.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            incoming = bubble.y() - view.cursorRect(previous).bottom() - 1
+            outgoing = view.cursorRect(QTextCursor(block.next())).top() - bubble.geometry().bottom() - 1
+            self.assertGreaterEqual(incoming, 18)
+            self.assertAlmostEqual(incoming, outgoing, delta=1)
+
+    def test_chat_history_survives_stop_and_marks_only_new_sessions(self) -> None:
+        controller, _, _, context = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        self.addCleanup(controller.shutdown)
+        window.show()
+        region = CaptureRegion(0, 0, 640, 480)
+        window._region_selected(region)
+        QTest.mouseClick(window.start_button, Qt.MouseButton.LeftButton)
+        self.wait_operation(controller, "start")
+        first_id = controller.session.session_id
+        window.question_input.setPlainText("First capture question")
+        with patch.object(context, "ask_async", side_effect=context.requests.append):
+            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+        context.on_answer_event(AnswerResult(
+            first_id, context.requests[-1].question_id, "First capture answer", None, (), (), 20, 50
+        ))
+        QTest.qWait(40)
+        self.assertIn("First capture answer", window.conversation.toPlainText())
+        self.assertNotIn("새로운 캡처 세션", window.conversation.toPlainText())
+        controller.pause_session()
+        self.wait_operation(controller, "pause")
+        controller.resume_session()
+        self.wait_operation(controller, "resume")
+        self.assertNotIn("새로운 캡처 세션", window.conversation.toPlainText())
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+        self.assertIn("First capture question", window.conversation.toPlainText())
+        self.assertIn("First capture answer", window.conversation.toPlainText())
+
+        window.showFullScreen()
+        window._region_selected(region)
+        QTest.mouseClick(window.start_button, Qt.MouseButton.LeftButton)
+        self.wait_operation(controller, "start")
+        second_id = controller.session.session_id
+        self.assertNotEqual(first_id, second_id)
+        window.question_input.setPlainText("Second capture question")
+        with patch.object(context, "ask_async", side_effect=context.requests.append):
+            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+        request = context.requests[-1]
+        self.assertEqual(request.session_id, second_id)
+        self.assertEqual(request.text, "Second capture question")
+        self.assertEqual(window._awaiting_question_id, request.question_id)
+        window._handle_answer_event(AnswerDelta(first_id, request.question_id, 0, "stale answer"))
+        chat = window.conversation.toPlainText()
+        self.assertEqual(chat.count("새로운 캡처 세션"), 1)
+        self.assertRegex(chat, r"새로운 캡처 세션 · \d{2}:\d{2}")
+        self.assertLess(chat.index("First capture question"), chat.index("새로운 캡처 세션"))
+        self.assertLess(chat.index("새로운 캡처 세션"), chat.index("Second capture question"))
+        self.assertNotIn("stale answer", chat)
+        window._handle_answer_event(AnswerDelta(second_id, request.question_id, 0, "Partial second answer"))
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+        self.assertIn("Partial second answer", window.conversation.toPlainText())
+
+    def test_long_question_grows_scrolls_and_sends_without_losing_text(self) -> None:
+        controller, _, _, context = self.make_controller()
+        window = MainWindow(controller)
+
+        def close_window():
+            controller.shutdown()
+            window.close()
+            window.deleteLater()
+            self.app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+        self.addCleanup(close_window)
+        window.show()
+        controller.start_session(CaptureRegion(0, 0, 640, 480), "default")
+        self.wait_operation(controller, "start")
+        editor = window.question_input
+        editor.setFocus()
+        initial_height = editor.height()
+        prefix = "Go " + "Unbroken" * 35
+        suffix = "Unbroken" * 180
+        message = prefix + suffix
+        editor.insertPlainText(prefix)
+        QTest.qWait(20)
+        self.assertGreater(editor.height(), initial_height)
+        editor.insertPlainText(suffix)
+        QTest.qWait(20)
+        self.assertEqual(editor.height(), editor.MAX_HEIGHT)
+        self.assertGreater(editor.verticalScrollBar().maximum(), 0)
+        self.assertEqual(editor.horizontalScrollBar().maximum(), 0)
+        self.assertTrue(editor.viewport().rect().contains(editor.cursorRect().center()))
+        self.assertGreater(editor.document().begin().layout().lineAt(0).textLength(), len("Go "))
+
+        window.showFullScreen()
+        QTest.qWait(20)
+        self.assertTrue(editor.viewport().rect().contains(editor.cursorRect().center()))
+        window.showNormal()
+        window.resize(950, 650)
+        QTest.qWait(20)
+        self.assertTrue(editor.viewport().rect().contains(editor.cursorRect().center()))
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.qWait(30)
+        self.assertEqual(context.requests[-1].text, message)
+        self.assertEqual(editor.toPlainText(), "")
+        self.assertEqual(editor.height(), initial_height)
+        _, bubble = window.conversation._user_bubbles[0]
+        self.assertEqual(bubble.editor.toPlainText(), message)
+        text_layout = bubble.editor.document().begin().layout()
+        self.assertGreater(text_layout.lineCount(), 1)
+        first_line, second_line = text_layout.lineAt(0), text_layout.lineAt(1)
+        self.assertGreater(first_line.textLength(), len("Go "))
+        self.assertGreater(second_line.y() - first_line.y(), first_line.height())
+        self.assertEqual(bubble.editor.verticalScrollBar().maximum(), 0)
+        self.assertEqual(bubble.editor.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(window.conversation.horizontalScrollBar().maximum(), 0)
+        end = QTextCursor(bubble.editor.document())
+        end.movePosition(QTextCursor.MoveOperation.End)
+        self.assertTrue(bubble.editor.viewport().rect().contains(bubble.editor.cursorRect(end).center()))
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+
+    def test_chat_scroll_tracks_new_activity_only_when_appropriate(self) -> None:
+        controller, _, _, context = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        self.addCleanup(controller.shutdown)
+        window.show()
+        region = CaptureRegion(0, 0, 640, 480)
+        window._region_selected(region)
+        controller.start_session(region, "default")
+        self.wait_operation(controller, "start")
+        history = "".join(
+            f"\n\n**YOU:** Question {i}\n\n**CLUE:** Answer {i}. " + "More text. " * 25
+            for i in range(20)
+        )
+        window._append_text(history)
+        QTest.qWait(50)
+        view = window.conversation
+        scroll = view.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        scroll.setValue(scroll.maximum() // 3)
+        reading_position = scroll.value()
+
+        controller.pause_session()
+        self.wait_operation(controller, "pause")
+        self.assertEqual(scroll.value(), reading_position)
+        controller.resume_session()
+        self.wait_operation(controller, "resume")
+        self.assertEqual(scroll.value(), reading_position)
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
+        window._region_selected(region)
+        window._show_runtime_notice("Capture status")
+        QTest.qWait(50)
+        self.assertEqual(scroll.value(), reading_position)
+
+        anchor = view.cursorForPosition(QPoint(0, 0))
+        anchor_y = view.cursorRect(anchor).top()
+        window._toggle_chat_only()
+        QTest.qWait(50)
+        self.assertLess(abs(view.cursorRect(anchor).top() - anchor_y), 35)
+        window._toggle_chat_only()
+        QTest.qWait(50)
+        self.assertLess(abs(view.cursorRect(anchor).top() - anchor_y), 35)
+        window.showFullScreen()
+        QTest.qWait(50)
+        self.assertLess(abs(view.cursorRect(anchor).top() - anchor_y), 35)
+        window.showNormal()
+        QTest.qWait(50)
+        self.assertLess(abs(view.cursorRect(anchor).top() - anchor_y), 35)
+
+        controller.start_session(region, "default")
+        self.wait_operation(controller, "start")
+        QTest.qWait(50)
+        self.assertIn("새로운 캡처 세션", view.toPlainText())
+        self.assertEqual(scroll.value(), scroll.maximum())
+
+        scroll.setValue(scroll.maximum() // 3)
+        window.question_input.setPlainText("A new question")
+        with patch.object(context, "ask_async", side_effect=context.requests.append):
+            QTest.keyClick(window.question_input, Qt.Key.Key_Return)
+        QTest.qWait(50)
+        self.assertEqual(scroll.value(), scroll.maximum())
+        request = context.requests[-1]
+        delta = "Streaming answer text. " * 80
+        scroll.setValue(scroll.maximum() // 3)
+        reading_position = scroll.value()
+        window._handle_answer_event(AnswerDelta(request.session_id, request.question_id, 0, delta))
+        QTest.qWait(100)
+        self.assertEqual(scroll.value(), reading_position)
+        scroll.setValue(scroll.maximum())
+        window._handle_answer_event(AnswerResult(
+            request.session_id, request.question_id, delta * 2, None, (), (), 20, 50
+        ))
+        QTest.qWait(50)
+        self.assertEqual(scroll.value(), scroll.maximum())
+        controller.stop_session()
+        self.wait_operation(controller, "stop")
 
     def test_window_renders_markdown_and_normalizes_escaped_math(self) -> None:
         controller, *_ = self.make_controller()

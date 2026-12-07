@@ -73,7 +73,7 @@ def env_int(name: str, default: int | None) -> int | None:
 def _openai_api_key() -> str:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
-        raise LLMError("llm_api_key_required", "CLUE 설정에서 OpenAI API 키를 입력하세요.")
+        raise LLMError("llm_api_key_required", "로컬 .env 또는 실행 환경에 OPENAI_API_KEY를 설정하세요.")
     return key
 
 
@@ -201,7 +201,7 @@ class OpenAIClient:
             events = self._client.responses.create(**kwargs)
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
-                raise LLMError("llm_auth_failed", "OpenAI 인증에 실패했습니다. CLUE 설정에서 API 키와 권한을 확인하세요.") from exc
+                raise LLMError("llm_auth_failed", "OpenAI 인증에 실패했습니다. 실행 환경의 API 키와 권한을 확인하세요.") from exc
             if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
                 raise LLMError("llm_request_failed", "OpenAI에 연결하지 못했습니다. 인터넷 연결을 확인하세요.", True) from exc
             raise LLMError("llm_request_failed", f"{type(exc).__name__}: {exc}", is_transient(exc)) from exc

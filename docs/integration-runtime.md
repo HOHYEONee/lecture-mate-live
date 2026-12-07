@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diag
 | `CLUE_ASR_DEVICE` | `auto` | GPU `large-v3-turbo` 우선. GPU 검사 실패 시 로컬 `base` INT8. `cpu`·`cuda`로 강제 선택 |
 | `CLUE_ASR_MODEL` | 장치에 따라 선택 | GPU 모델 또는 명시 장치용 모델명·로컬 경로 재정의. 자동 CPU 전환은 `base` 사용 |
 | `CLUE_USE_KO_RERANKER` | `0` | 멘토링 기본 구성에서 비활성. 임베딩은 CPU |
-| `OPENAI_API_KEY` | 없음 | 설정 → OpenAI API 키 설정에서 저장합니다. 키가 비어 있으면 첫 질문에서도 입력을 요청합니다. |
+| `OPENAI_API_KEY` | 없음 | 로컬 `.env` 또는 실행 환경에서 설정합니다. 키가 없으면 캡처는 계속 사용할 수 있습니다. |
 | `CLUE_FAKE_LLM` | `0` | 기본은 실제 GPT 스트리밍. `1`은 개발용 테스트 답변 |
 | `CLUE_MODEL` | `gpt-6.1-sol` | 맥락 모듈의 기본 모델. 사용할 모델을 재정의할 수 있습니다. |
 | `CLUE_REASONING_EFFORT` | 모델 기본값 | 추론 강도를 지정합니다. 맥락 모듈의 시연 권장값은 `medium`입니다. |

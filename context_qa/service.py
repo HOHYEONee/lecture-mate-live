@@ -118,6 +118,9 @@ class ContextQAService:
         self._queue = input_queue
         self._on_answer_event = on_answer_event
         self._on_error = on_error
+        self.last_selection = None
+        self.last_prompt = None
+        self.last_usage = None
         self._stopping.clear()
         self._start_rag(session_id)
         self._ingest_thread = threading.Thread(
@@ -269,21 +272,28 @@ class ContextQAService:
         request = task.request
         stream: LLMStream | None = None
         try:
-            assert self._store is not None and self._session_dir is not None
+            with self._qa_lock:
+                if task.done or request.session_id != self._session_id:
+                    return
+                store, session_dir, rag = self._store, self._session_dir, self.rag
+            assert store is not None and session_dir is not None
             question_type = classify(request.text)
-            self._store.add_question(request, question_type=question_type.value)
+            store.add_question(request, question_type=question_type.value)
             task.registered = True
             selection = select(
                 request,
                 question_type,
-                self._store,
-                self.rag,
+                store,
+                rag,
                 max_frames=self._max_frames,
                 recent_window_ms=self._recent_window_ms,
             )
-            bundle = build_prompt(request, selection, self._session_dir)
-            self.last_selection = selection
-            self.last_prompt = bundle
+            bundle = build_prompt(request, selection, session_dir)
+            with self._qa_lock:
+                if task.done:
+                    return
+                self.last_selection = selection
+                self.last_prompt = bundle
             task.rag_search_ms = selection.rag_search_ms
             if self._llm is None:
                 self._llm = OpenAIClient()
@@ -344,7 +354,9 @@ class ContextQAService:
         except LLMError as exc:
             self._finish(task, _failed(task, exc.code, str(exc)))
         except sqlite3.Error as exc:
-            self._report("db_write_failed", f"question {request.question_id}: {exc}", True, request.question_id)
+            with self._qa_lock:
+                if not task.done:
+                    self._report("db_write_failed", f"question {request.question_id}: {exc}", True, request.question_id)
             self._finish(task, _failed(task, "db_write_failed", str(exc)))
         except Exception as exc:
             self._finish(task, _failed(task, "internal_error", f"{type(exc).__name__}: {exc}"))
@@ -358,15 +370,16 @@ class ContextQAService:
                 self._record(task, task.terminal)
 
     def _record(self, task: _QuestionTask, event: AnswerEvent) -> None:
-        if self._store is None or isinstance(event, AnswerDelta):
+        if isinstance(event, AnswerDelta):
             return
         with self._qa_lock:
-            if task.recorded:
+            store = self._store
+            if task.recorded or store is None or task.request.session_id != store.session_id:
                 return
             task.recorded = True
             usage = task.usage
             try:
-                self._store.add_answer(
+                store.add_answer(
                     event,
                     input_tokens=usage.input_tokens if usage else None,
                     output_tokens=usage.output_tokens if usage else None,

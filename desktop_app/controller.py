@@ -634,7 +634,7 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     if fake_llm:
         controller.startup_notices = ("개발용 테스트 답변 모드입니다.",)
     elif not key_configured:
-        controller.startup_notices = ("실제 질의응답을 사용하려면 설정에서 OpenAI API 키를 입력하세요.",)
+        controller.startup_notices = ("실제 질의응답을 사용하려면 로컬 .env에 OPENAI_API_KEY를 설정하세요.",)
     if not audio_enabled:
         controller.startup_notices += ("음성 수집이 꺼져 있습니다. 화면 기반 질의응답을 사용할 수 있습니다.",)
     controller.window_capture_backend = capture_backend

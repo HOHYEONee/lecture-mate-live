@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from context_qa import (
     ContextSelection,
     ContextStore,
     FakeLLM,
+    FakeRAG,
     LLMError,
     OpenAIClient,
     QuestionType,
@@ -135,6 +137,41 @@ class QATestBase(unittest.TestCase):
 
 
 class AnswerFlowTests(QATestBase):
+    def test_new_session_does_not_include_previous_capture_context(self) -> None:
+        self.service.drain_and_stop()
+        rag = FakeRAG()
+        self.service = ContextQAService(llm=self.llm, rag=rag, poll_timeout_s=0.05)
+        first_queue: Queue = Queue()
+        self.service.start(SID, str(self.session_dir), first_queue, self.log, self.errors.append)
+        first_queue.put(TranscriptSegment(SID, "old-transcript", 1000, 1800, "Old capture context"))
+        first_queue.join()
+        self.service.ask_async(question("first", 4000, text="Old capture question"))
+        self.assertIsInstance(self.log.wait_terminal("first")[0], AnswerResult)
+        self.service.drain_and_stop()
+        with ContextStore(SID, self.session_dir / "metadata.db") as old_store:
+            self.assertEqual(old_store.count("transcripts"), 1)
+            self.assertEqual(old_store.count("text_chunks"), 1)
+            self.assertEqual(len(old_store.recent_qa(5, until_ms=5000)), 1)
+
+        second_dir = self.session_dir / "second"
+        second_dir.mkdir()
+        self.service.start("s2", str(second_dir), Queue(), self.log, self.errors.append)
+        self.assertEqual(rag.restored, ())
+        self.assertIsNone(self.service.last_prompt)
+        request = question("second", 4000, text="New capture question")
+        self.service.ask_async(replace(
+            request, session_id="s2",
+            input_frame=replace(request.input_frame, session_id="s2"),
+            submit_frame=replace(request.submit_frame, session_id="s2"),
+        ))
+        self.assertIsInstance(self.log.wait_terminal("second")[0], AnswerResult)
+        selection = self.service.last_selection
+        self.assertTrue(all(frame.session_id == "s2" for frame in selection.snapshots))
+        self.assertFalse(selection.past_frames or selection.recent_frames)
+        self.assertFalse(selection.past_transcripts or selection.recent_transcripts)
+        self.assertFalse(selection.qa_history)
+        self.assertEqual(self.errors, [])
+
     def test_streams_deltas_and_single_result(self) -> None:
         store = self.service.store
         assert store is not None
