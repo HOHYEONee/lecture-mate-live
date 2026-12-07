@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from ..dataset import RUBRICS, atomic_json
 from .packages import TEAM, read_blind
-from .store import HumanScoring, ScoringStore, components
+from .store import HumanScoring, ScoringStore, components, scoring_rubric
 
 ERRORS = (ValueError, OSError, sqlite3.Error)
 TEXT_FORMAT = Qt.TextFormat.PlainText
@@ -214,9 +214,8 @@ class HumanScoringPanel(QWidget):
         rubric = QGroupBox("모범답안과 채점 기준")
         rubric_layout = QVBoxLayout(rubric)
         rubric_layout.addWidget(label(question["expected_answer"]))
-        for name, scores in zip(RUBRICS, question["scoring_criteria"]):
-            if any(scores):
-                rubric_layout.addWidget(label(name + "\n" + "\n".join(f"{i}점   {v}" for i, v in enumerate(scores))))
+        for name, levels in scoring_rubric(question).items():
+            rubric_layout.addWidget(label(name + "\n" + "\n".join(f"{point}점   {text}" for point, text in levels.items())))
         content.addWidget(rubric)
 
         common = question["evidence"]

@@ -8,7 +8,7 @@ from pathlib import Path
 from random import SystemRandom
 from uuid import uuid4
 
-from ..dataset import TYPES, dumps
+from ..dataset import RUBRICS, TYPES, dumps
 from ..storage import connection, utc_now
 from .packages import BlindPackage, Evidence, SCHEMA, TEAM, evidence_png, validate_blind
 
@@ -17,6 +17,14 @@ SUBSCORES = ("relevance", "validity", "answer_correctness")
 
 def components(question: dict) -> tuple[str, ...]:
     return SUBSCORES if question["question_type"] == TYPES[2] else ("score",)
+
+
+def scoring_rubric(question: dict) -> dict[str, dict[str, str]]:
+    indices = range(1, len(RUBRICS)) if components(question) == SUBSCORES else (0,)
+    return {
+        RUBRICS[index]: {str(level): text for level, text in enumerate(question["scoring_criteria"][index])}
+        for index in indices
+    }
 
 
 def valid_score(value) -> bool:

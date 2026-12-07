@@ -134,6 +134,12 @@ class BlindPackage:
         return self.manifest["questions"]
 
 
+def missing_hovie_additional(run: dict) -> tuple[str, ...]:
+    recorded = {row["question_id"] for row in run["hovie"] if row["variant"] == "additional_30s"}
+    return tuple(q["question_id"] for q in run["dataset"]["questions"]
+                 if q["question_type"] == TYPES[-1] and q["question_id"] not in recorded)
+
+
 def official_answers(run: dict, dataset: Dataset):
     by_question = {qid: [] for qid in QIDS}
     issues, seen = [], set()
@@ -352,6 +358,28 @@ def session_image(folder: Path, value) -> Path | None:
     return path if path.is_relative_to(folder.resolve()) and path.is_file() else None
 
 
+def _original_answer_map(run: dict) -> list[dict]:
+    latest_attempt = {row["answer_id"]: row["record"].get("state")
+                      for row in sorted(run["attempts"], key=lambda row: row["attempt_no"])}
+    answers = []
+    for row in run["conditions"]:
+        failed = None
+        if row["status"] == "saved":
+            failed = False
+        elif row["status"] == "failed" and latest_attempt.get(row["answer_id"]) == "failed":
+            failed = True
+        answers.append({**{key: row[key] for key in ("answer_id", "question_id", "condition_id")},
+                        "generation_failed": failed})
+    for row in run["hovie"]:
+        failed = row["record"].get("failed")
+        answers.append({
+            "answer_id": row["answer_id"], "question_id": row["question_id"],
+            "condition_id": "hovie", "variant": row["variant"],
+            "generation_failed": failed if type(failed) is bool else None,
+        })
+    return answers
+
+
 def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, Evidence] | None = None) -> None:
     from session_analyzer.reader import read_session
 
@@ -375,13 +403,7 @@ def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, E
         blind = build_blind(run, owner, evidence)
     except ValueError:
         blind = None  # incomplete source runs are valid backups
-    answer_map = [
-        {k: row[k] for k in ("answer_id", "question_id", "condition_id")}
-        for row in run["conditions"]
-    ] + [
-        {"answer_id": row["answer_id"], "question_id": row["question_id"],
-         "condition_id": "hovie", "variant": row["variant"]} for row in run["hovie"]
-    ]
+    answer_map = _original_answer_map(run)
     images = {row["image_path"] for key in ("frames", "question_frames")
               for row in (collection or {}).get("tables", {}).get(key, []) if row.get("image_path")}
     for item in run["questions"]:
@@ -411,7 +433,7 @@ def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, E
         scoring_identity = blind.identity if blind is not None else None
         write_json(archive, "package.json", {
             "kind": ORIGINAL, "schema_version": SCHEMA, "package_id": uuid5(
-                NAMESPACE_URL, f"{ORIGINAL}/{owner}/{run_hash}/{collection_hash}/{digest(scoring_identity)}"
+                NAMESPACE_URL, f"{ORIGINAL}/{owner}/{run_hash}/{collection_hash}/{digest(scoring_identity)}/{digest(answer_map)}"
             ).hex,
             "run_id": run["run_id"], "owner_id": owner, "owner_name": TEAM[owner],
             "dataset_version": run["dataset"]["version"], "evaluation_hash": run_hash,

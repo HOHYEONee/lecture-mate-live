@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -7,14 +8,15 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
 from zlib import compress, crc32
 
-from final_evaluation.dataset import Dataset, QIDS, TYPES, Question, dumps
-from final_evaluation.scoring.claude import ClaudeScoring, PROMPT_HASH
+from final_evaluation.dataset import Dataset, QIDS, RUBRICS, TYPES, Question, dumps
+from final_evaluation.scoring.claude import MAX_BATCH_SIZE, ClaudeScoring, PROMPT_HASH, PROMPT_VERSION, batch_upper_bounds
 from final_evaluation.scoring.packages import (
-    TEAM, Evidence, build_blind, digest, read_blind, write_blind, write_original,
+    TEAM, Evidence, build_blind, digest, missing_hovie_additional, read_blind, write_blind, write_original,
 )
 from final_evaluation.scoring.store import HumanScoring, ScoringStore, components
 from final_evaluation.storage import CONDITIONS, RunStore, connection, read_run
@@ -128,6 +130,10 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(meta["scoring_package"], package.identity)
                 self.assertEqual(archive.read(next(iter(package.assets))), PIXEL)
                 self.assertEqual(len(meta["answer_map"]), 91)
+                mapping = {row["answer_id"]: row for row in meta["answer_map"]}
+                self.assertIs(mapping[base_failure["answer_id"]]["generation_failed"], True)
+                self.assertTrue(all(row["generation_failed"] is False for row in mapping.values()
+                                    if row["answer_id"] != base_failure["answer_id"]))
                 self.assertIn("session/collection.json", archive.namelist())
                 collection = json.loads(archive.read("session/collection.json"))
                 self.assertEqual([row["text"] for row in collection["tables"]["transcripts"]], ["세션 전사"])
@@ -162,13 +168,102 @@ class PackageTests(unittest.TestCase):
             write_original(root / "partial.zip", folder, owner)
             with ZipFile(root / "partial.zip") as archive:
                 self.assertEqual(json.loads(archive.read("evaluation.json"))["status"], "running")
-                self.assertIsNone(json.loads(archive.read("package.json"))["scoring_package"])
+                manifest = json.loads(archive.read("package.json"))
+                self.assertIsNone(manifest["scoring_package"])
+                waiting = next(row for row in manifest["answer_map"]
+                               if row["question_id"] == "Q01" and row["condition_id"] == "a")
+                self.assertIsNone(waiting["generation_failed"])
+            store = RunStore(folder)
+            aid = waiting["answer_id"]
+            store.save_attempt(aid, 1, {"state": "failed", "error_code": "timeout"})
+            store.save_result(aid, {"answer_id": aid, "condition_id": "a", "answer": "", "error_code": "timeout"},
+                              status="failed")
+            write_original(root / "partial.zip", folder, owner)
+            with ZipFile(root / "partial.zip") as archive:
+                flagged = next(row for row in json.loads(archive.read("package.json"))["answer_map"]
+                               if row["answer_id"] == aid)
+                self.assertIs(flagged["generation_failed"], True)
             run["dataset"]["title"] = "버전 불일치"
             with self.assertRaises(ValueError):
                 build_blind(run, owner)
 
 
 class ScoringTests(unittest.TestCase):
+    def test_claude_v2_exports_shared_information_and_distinct_questions_by_default(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, run = fixture(root)
+            evidence = {"Q02": Evidence("공통 참고 자료", (PIXEL,))}
+            package = build_blind(run, next(iter(TEAM)), evidence)
+            judge = ClaudeScoring(ScoringStore(root / "grades.db"), package, model_name="Claude 합성")
+            batches = judge.allocate()
+            output = root / "claude.zip"
+            judge.write_batches(output, batches)
+            questions = {q["question_id"]: q for q in package.questions}
+            sizes = []
+            with ZipFile(output) as archive:
+                self.assertEqual(sha256(archive.read("prompt.txt")).hexdigest(), PROMPT_HASH)
+                for batch in batches:
+                    request = json.loads(archive.read(f"{batch}/request.json"))
+                    records = request["records"]
+                    sizes.append(len(records))
+                    self.assertEqual(len(records), len({row["question_id"] for row in records}))
+                    self.assertEqual(request["result_header"]["prompt_version"], PROMPT_VERSION)
+                    for row in records:
+                        question = questions[row["question_id"]]
+                        self.assertEqual(set(row), {"answer_id", "answer", "question_id", "question_type", "question",
+                                                   "reference_time", "trigger_condition", "follow_up",
+                                                   "expected_answer", "scoring_criteria", "common_evidence"})
+                        for field in ("question_id", "question_type", "question", "reference_time",
+                                      "trigger_condition", "follow_up", "expected_answer"):
+                            self.assertEqual(row[field], question[field])
+                        self.assertEqual(row["common_evidence"], question["evidence"])
+                        indices = (1, 2, 3) if question["question_type"] == TYPES[2] else (0,)
+                        self.assertEqual(set(row["scoring_criteria"]), {RUBRICS[i] for i in indices})
+                        for index in indices:
+                            self.assertEqual(row["scoring_criteria"][RUBRICS[index]],
+                                             dict(zip(("0", "1", "2"), question["scoring_criteria"][index])))
+                        for asset in row["common_evidence"]["images"]:
+                            self.assertEqual(archive.read(f"{batch}/{asset}"), package.assets[asset])
+            self.assertEqual(sorted(sizes), [1] + [MAX_BATCH_SIZE] * 6)
+            self.assertEqual(batch_upper_bounds(judge.records.values(), MAX_BATCH_SIZE)[1], 1)
+            with self.assertRaises(ValueError):
+                judge.allocate(16, retry=True, reason="입력 오류")
+
+    def test_legacy_claude_job_keeps_issued_prompt_and_results(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, run = fixture(root)
+            package = build_blind(run, next(iter(TEAM)))
+            store = ScoringStore(root / "grades.db")
+            old_hash = "2c6ee2594d27abbc935daf74e12cc1773b87b5dae2d257619b460247ab3a7dd2"
+            store.open_scoring(package, "llm", "claude", {
+                "provider": "Anthropic", "model_name": "Claude 기존", "model_version": None,
+                "settings": "", "notes": "", "lecture_title": package.manifest["lecture_title"],
+                "prompt_version": "1", "prompt_hash": old_hash,
+                "batches": {}, "results": {}, "history": [], "imports": [],
+            })
+            judge = ClaudeScoring(store, package)
+            batch = judge.allocate(1)[0]
+            response = judge_output(judge, batch)
+            judge.import_response(dumps(response))
+            first_result = judge.state()["results"]
+            resumed = ClaudeScoring(store, package)
+            self.assertEqual(resumed.state()["results"], first_result)
+            with self.assertRaisesRegex(ValueError, "모델"):
+                ClaudeScoring(store, package, model_name="Claude 변경")
+            output = root / "legacy.zip"
+            resumed.write_batches(output, (batch,))
+            with ZipFile(output) as archive:
+                self.assertEqual(sha256(archive.read("prompt.txt")).hexdigest(), old_hash)
+                request = json.loads(archive.read(f"{batch}/request.json"))
+                self.assertEqual(request["result_header"]["prompt_version"], "1")
+                record = request["records"][0]
+                self.assertNotIn("reference_time", record)
+                self.assertTrue(all(isinstance(levels, list) for levels in record["scoring_criteria"].values()))
+            resumed.finalize()
+            self.assertEqual(resumed.export()["results"], first_result)
+
     def test_human_resume_profile_isolation_partial_points_and_finalize_lock(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -267,6 +362,15 @@ class ScoringTests(unittest.TestCase):
                                   evaluated_at="2026-12-08T21:00:00+09:00")
             grade = judge.state()
             self.assertEqual([r["status"] for r in grade["history"] if r["answer_id"] == aid], ["unscorable", "scored"])
+            another_batch = next(batch_id for batch_id in batch_ids if batch_id != batch)
+            reply = judge_output(judge, another_batch, new_state["batches"][another_batch]["answer_ids"][:1])
+            row = reply["results"][0]
+            row.pop("subscores", None)
+            row.pop("total_score", None)
+            row.update(status="technical_error", score=None, review_required=True)
+            judge.import_response(dumps(reply))
+            self.assertEqual(judge.progress(judge.state())["technical_errors"], 1)
+            self.assertIsNone(judge.state()["results"][row["answer_id"]]["total_score"])
             fresh = ClaudeScoring(ScoringStore(store.path), package)
             self.assertEqual(fresh.scoring_id, judge.scoring_id)
             fresh.finalize()
@@ -343,6 +447,38 @@ class ScoringTests(unittest.TestCase):
 
 
 class ScoringUITests(unittest.TestCase):
+    def test_export_warns_for_hovie_30s_missing_but_keeps_blind_package(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+        from final_evaluation.scoring.claude_ui import ClaudePanel
+        from final_evaluation.scoring.package_ui import PackageDialog
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder, run = fixture(root)
+            self.assertEqual(missing_hovie_additional(run), ("Q09", "Q15"))
+            RunStore(folder).save_hovie("Q09", "additional_30s", "", None, None, 30, "실측 실패", True)
+            run = read_run(folder)
+            self.assertEqual(missing_hovie_additional(run), ("Q15",))
+            dialog = PackageDialog(folder, root, run)
+            dialog.owner.setCurrentIndex(1)
+            for is_blind, name in ((True, "blind.zip"), (False, "original.zip")):
+                output = root / name
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok) as warning, \
+                        patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")):
+                    dialog._export(blind=is_blind)
+                warning.assert_called_once()
+                self.assertIn("Q15", warning.call_args.args[2])
+                self.assertNotIn("Q09", warning.call_args.args[2])
+                self.assertTrue(output.is_file())
+            package = read_blind(root / "blind.zip")
+            self.assertEqual(sum(len(q["answers"]) for q in package.questions), 92)
+            panel = ClaudePanel(root)
+            self.assertEqual((panel.size.minimum(), panel.size.value(), panel.size.maximum()), (1, 15, 15))
+            panel.close()
+            app.processEvents()
+
     def test_offline_entry_point_and_six_card_scoring(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication

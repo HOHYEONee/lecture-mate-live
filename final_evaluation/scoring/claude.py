@@ -5,23 +5,23 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from random import SystemRandom
-import re
 from uuid import uuid4
 
-from ..dataset import RUBRICS, TYPES
+from ..dataset import TYPES, dumps
 from ..storage import utc_now
 from .packages import SCHEMA, BlindPackage, atomic_zip, check_secret_text, digest, exact, parse_json, write_json
-from .store import SUBSCORES, ScoringStore, components, valid_score
+from .store import SUBSCORES, ScoringStore, scoring_rubric, valid_score
 
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 PROMPT = Path(__file__).with_name("claude_prompt.txt").read_text(encoding="utf-8")
 PROMPT_HASH = sha256(PROMPT.encode("utf-8")).hexdigest()
 RESULT_KIND = "clue-claude-batch-result"
+MAX_BATCH_SIZE = 15
 
 
 def split_batches(records: dict, answer_ids: list[str], size: int) -> list[list[str]]:
-    if type(size) is not int or not 1 <= size <= 15:
-        raise ValueError("묶음 크기는 1~15개로 지정하세요.")
+    if type(size) is not int or not 1 <= size <= MAX_BATCH_SIZE:
+        raise ValueError(f"묶음 크기는 1~{MAX_BATCH_SIZE}개로 지정하세요.")
     random = SystemRandom()
     buckets = defaultdict(deque)
     shuffled = list(answer_ids)
@@ -44,6 +44,16 @@ def split_batches(records: dict, answer_ids: list[str], size: int) -> list[list[
     return groups
 
 
+def batch_upper_bounds(records, size: int) -> tuple[int, int]:
+    """The worst case over distinct questions, including the complete rubric and evidence."""
+    lengths, images = {}, {}
+    for row in records:
+        qid = row["question_id"]
+        lengths[qid] = max(lengths.get(qid, 0), len(dumps(row)))
+        images[qid] = len(row["common_evidence"]["images"])
+    return sum(sorted(lengths.values(), reverse=True)[:size]), sum(sorted(images.values(), reverse=True)[:size])
+
+
 def _date(value):
     if value is None:
         return
@@ -57,29 +67,42 @@ class ClaudeScoring:
         self.store, self.package = store, package
         prior = next((s for s in store.list_scoring("llm", "claude") if s["run_id"] == package.identity["run_id"]), None)
         if prior:
-            if prior["prompt_hash"] != PROMPT_HASH or prior["prompt_version"] != PROMPT_VERSION:
-                raise ValueError("기존 실행의 표준 프롬프트 버전이 현재 버전과 다릅니다.")
             if model_name.strip() and (model_name.strip(), model_version, settings, notes) != (
                 prior["model_name"], prior["model_version"], prior["settings"], prior["notes"]
             ):
                 raise ValueError("채점을 시작한 Claude 모델과 설정은 변경할 수 없습니다.")
         elif not model_name.strip():
             raise ValueError("공식 평가에 사용할 Claude 모델명을 입력하세요.")
-        self.scoring_id = store.open_scoring(package, "llm", "claude", {
+        state = store.open_scoring(package, "llm", "claude", {
             "provider": "Anthropic", "model_name": model_name.strip(), "model_version": model_version,
             "settings": settings, "notes": notes, "lecture_title": package.manifest["lecture_title"],
             "prompt_version": PROMPT_VERSION, "prompt_hash": PROMPT_HASH,
             "batches": {}, "results": {}, "history": [], "imports": [],
-        })["scoring_id"]
+        })
+        self.scoring_id = state["scoring_id"]
+        version = state["prompt_version"]
+        if version == "1":
+            self.prompt = Path(__file__).with_name("claude_prompt_v1.txt").read_text(encoding="utf-8")
+        elif version == PROMPT_VERSION:
+            self.prompt = PROMPT
+        else:
+            raise ValueError("이 실행에서 사용한 표준 프롬프트 버전을 지원하지 않습니다.")
+        if sha256(self.prompt.encode("utf-8")).hexdigest() != state["prompt_hash"]:
+            raise ValueError("이 실행에서 사용한 표준 프롬프트의 해시가 일치하지 않습니다.")
         self.records = {}
         for question in package.questions:
-            indices = range(1, 4) if components(question) == SUBSCORES else (0,)
+            rubric = scoring_rubric(question)
+            if version == "1":
+                # Re-export issued v1 requests with their original fields and rubric ordering.
+                context = {"scoring_criteria": {title: list(levels.values()) for title, levels in rubric.items()}}
+            else:
+                context = {key: question[key] for key in ("reference_time", "trigger_condition", "follow_up")}
+                context["scoring_criteria"] = rubric
             for answer in question["answers"]:
                 self.records[answer["answer_id"]] = {
                     **answer, "question_id": question["question_id"], "question_type": question["question_type"],
                     "question": question["question"], "expected_answer": question["expected_answer"],
-                    "scoring_criteria": {RUBRICS[i]: question["scoring_criteria"][i] for i in indices},
-                    "common_evidence": question["evidence"],
+                    "common_evidence": question["evidence"], **context,
                 }
 
     def state(self):
@@ -99,7 +122,7 @@ class ClaudeScoring:
             "missing": sorted(self.records.keys() - results.keys()),
         }
 
-    def allocate(self, size: int, *, retry: bool = False, reason: str = "") -> tuple[str, ...]:
+    def allocate(self, size: int = MAX_BATCH_SIZE, *, retry: bool = False, reason: str = "") -> tuple[str, ...]:
         with self._update() as state:
             allocated = {aid for batch in state["batches"].values() for aid in batch["answer_ids"]}
             if retry:
@@ -134,7 +157,7 @@ class ClaudeScoring:
         if not batch_ids or len(set(batch_ids)) != len(batch_ids) or any(b not in state["batches"] for b in batch_ids):
             raise ValueError("저장할 Claude 묶음을 확인하세요.")
         with atomic_zip(target) as archive:
-            archive.writestr("prompt.txt", PROMPT.encode("utf-8"))
+            archive.writestr("prompt.txt", self.prompt.encode("utf-8"))
             for batch_id in batch_ids:
                 batch = state["batches"][batch_id]
                 records = [self.records[aid] for aid in batch["answer_ids"]]

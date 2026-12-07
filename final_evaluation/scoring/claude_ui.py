@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..dataset import atomic_json
-from .claude import ClaudeScoring, PROMPT
+from .claude import MAX_BATCH_SIZE, ClaudeScoring, PROMPT, batch_upper_bounds
 from .packages import JSON_LIMIT, read_blind
 from .store import ScoringStore
 from .ui import ERRORS, button, label
@@ -32,9 +32,16 @@ class ClaudePanel(QWidget):
         layout.addLayout(opening)
         self.status = label("Claude 평가에 사용할 블라인드 ZIP을 여세요.")
         layout.addWidget(self.status)
+        layout.addWidget(label(
+            "묶음마다 프로젝트 밖에서 새 Claude 시크릿 채팅(Incognito Chat)을 사용하세요. "
+            "같은 모델과 표준 프롬프트를 유지하고, 가능한 경우 개인 맞춤 설정과 사용자 지정 스타일을 끄세요. "
+            "Claude가 반환한 JSON 원본을 파일로 저장한 뒤 시크릿 채팅을 종료하세요."
+        ))
         form = QFormLayout()
         self.size = QSpinBox()
-        self.size.setRange(1, 15)
+        self.size.setRange(1, MAX_BATCH_SIZE)
+        self.size.setValue(MAX_BATCH_SIZE)
+        self.size.setToolTip("공통 근거 이미지가 많거나 입력이 길면 묶음당 답변 상한을 줄이세요.")
         form.addRow("묶음당 답변 상한", self.size)
         self.evaluated_at = QLineEdit()
         self.evaluated_at.setPlaceholderText("2026-12-08T20:00:00+09:00")
@@ -58,7 +65,7 @@ class ClaudePanel(QWidget):
                 bar.addWidget(widget)
             layout.addLayout(bar)
         prompt = QHBoxLayout()
-        prompt.addWidget(button("표준 프롬프트 복사", lambda: QGuiApplication.clipboard().setText(PROMPT)))
+        prompt.addWidget(button("표준 프롬프트 복사", lambda: QGuiApplication.clipboard().setText(self._current_prompt())))
         prompt.addWidget(button("표준 프롬프트 파일 저장", self._save_prompt))
         layout.addLayout(prompt)
         self.details = QPlainTextEdit()
@@ -133,10 +140,10 @@ class ClaudePanel(QWidget):
             self.batches.addItem(text, batch_id)
             info.append(text + (f" · 재처리 {batch['reason']}" if batch["retry"] else ""))
         self.batches.setCurrentIndex(max(0, self.batches.findData(choice)))
-        self.status.setText(f"{state['lecture_title']} · {state['model_name']} · "
+        self.status.setText(f"{state['lecture_title']} · {state['model_name']} · 프롬프트 v{state['prompt_version']} · "
                             f"{'확정' if locked else '진행 중'} · 발행 답변 {counts['allocated']}/{counts['total']} · "
                             f"수신 {counts['received']} · 채점 {counts['scored']} · "
-                            f"평가 불가 {counts['unscorable']} · 기술 오류 {counts['technical_errors']} · "
+                            f"근거 부족·누락 {counts['unscorable']} · Claude 처리 실패 {counts['technical_errors']} · "
                             f"미수신 {len(counts['missing'])}")
         missing = [f"{self.session.records[aid]['question_id']}  {aid}" for aid in counts["missing"]]
         unresolved = [f"{row['question_id']}  {aid} · {row['status']} · {row['reason']}"
@@ -150,12 +157,12 @@ class ClaudePanel(QWidget):
             if not accepted:
                 return
         size = self.size.value()
-        estimate = max((len(row["question"]) + len(row["answer"]) + len(row["expected_answer"])
-                        + len(str(row["scoring_criteria"])) + len(row["common_evidence"]["text"])
-                        for row in self.session.records.values()), default=0) * size
-        if estimate > 36_000 and QMessageBox.question(
+        text_bound, image_bound = batch_upper_bounds(self.session.records.values(), size)
+        if (text_bound > 36_000 or image_bound > MAX_BATCH_SIZE) and QMessageBox.question(
             self, "큰 평가 묶음",
-            f"묶음당 본문 상한 추정치가 {estimate:,}자입니다. 이미지 입력과 모델별 토큰화에 따라 실제 규모는 달라집니다. 계속하시겠습니까?"
+            f"묶음당 입력 상한 추정치는 본문 {text_bound:,}자와 공통 근거 이미지 {image_bound}장입니다. "
+            "입력이 길거나 첨부가 많으면 묶음당 답변 상한을 줄이세요. 현재 크기로 계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         path = self._zip_path()
@@ -207,8 +214,8 @@ class ClaudePanel(QWidget):
     def _finalize(self):
         counts = self.session.progress(self.state)
         if QMessageBox.question(self, "Claude 최종 확정",
-                               f"채점 {counts['scored']}/{counts['total']} · 평가 불가 {counts['unscorable']} · "
-                               f"기술 오류 {counts['technical_errors']} · 미수신 {len(counts['missing'])}\n\n"
+                               f"채점 {counts['scored']}/{counts['total']} · 근거 부족·누락 {counts['unscorable']} · "
+                               f"Claude 처리 실패 {counts['technical_errors']} · 미수신 {len(counts['missing'])}\n\n"
                                "현재 기록을 확정하고 읽기 전용으로 전환하시겠습니까?") == QMessageBox.StandardButton.Yes:
             try:
                 self.session.finalize()
@@ -225,11 +232,14 @@ class ClaudePanel(QWidget):
             except ERRORS as exc:
                 self._error(exc)
 
+    def _current_prompt(self):
+        return self.session.prompt if self.session else PROMPT
+
     def _save_prompt(self):
         path, _ = QFileDialog.getSaveFileName(self, "표준 Claude 프롬프트", "claude_prompt.txt", "텍스트 (*.txt)")
         if path:
             try:
-                Path(path).write_bytes(PROMPT.encode("utf-8"))
+                Path(path).write_bytes(self._current_prompt().encode("utf-8"))
             except OSError as exc:
                 self._error(exc)
 
