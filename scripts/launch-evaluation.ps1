@@ -67,12 +67,12 @@ try {
     } -Launch {
         $clueGuiErrors = Join-Path $clueLogDir "gui-$stamp-error.log"
         $clueGui = Start-Process -FilePath $cluePythonw -ArgumentList @('-m', 'scripts.evaluation_launcher') `
-            -WorkingDirectory $clueRoot -WindowStyle Hidden -PassThru `
+            -WorkingDirectory $clueRoot -WindowStyle Normal -PassThru `
             -RedirectStandardOutput (Join-Path $clueLogDir "gui-$stamp.log") `
             -RedirectStandardError $clueGuiErrors
         $clueBootstrapLock.Dispose()
         $clueBootstrapLock = $null
-        if ($clueGui.WaitForExit(1200) -and $clueGui.ExitCode -notin @(0, 2)) {
+        if ($clueGui.WaitForExit(1200) -and $null -ne $clueGui.ExitCode -and $clueGui.ExitCode -notin @(0, 2)) {
             throw "모드 선택 창을 열지 못했습니다 (종료 코드 $($clueGui.ExitCode)). Qt 및 Windows 실행 환경을 확인하고 다시 실행하세요.`n$clueGuiErrors"
         }
     }

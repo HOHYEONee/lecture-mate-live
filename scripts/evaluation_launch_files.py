@@ -15,6 +15,42 @@ def new_log(folder, label):
     return folder / f"{label}-{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.log"
 
 
+def restore_windows_window(pid, title):
+    """Show the matching window even if its first launch requested SW_HIDE."""
+    if os.name != "nt" or pid <= 0:
+        return False
+    from ctypes import WINFUNCTYPE, WinDLL, byref, create_unicode_buffer, wintypes
+
+    user = WinDLL("user32")
+    callback_type = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
+    user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, wintypes.LPDWORD)
+    user.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
+    user.IsIconic.argtypes = (wintypes.HWND,)
+    user.ShowWindowAsync.argtypes = (wintypes.HWND, wintypes.INT)
+    user.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    target = None
+
+    @callback_type
+    def find(hwnd, _):
+        nonlocal target
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, byref(owner))
+        text = create_unicode_buffer(len(title) + 2)
+        if owner.value == pid and user.GetWindowTextW(hwnd, text, len(text)) and text.value == title:
+            target = hwnd
+            return False
+        return True
+
+    user.EnumWindows(find, 0)
+    if target is None:
+        return False
+    if not user.ShowWindowAsync(target, 9 if user.IsIconic(target) else 5):  # SW_RESTORE / SW_SHOW
+        return False
+    user.SetForegroundWindow(target)
+    return True
+
+
 @contextmanager
 def installer_lock(root):
     """Match the exclusive FileShare.None lock in setup-demo.ps1."""

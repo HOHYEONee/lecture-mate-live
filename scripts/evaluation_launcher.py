@@ -15,9 +15,10 @@ from PySide6.QtWidgets import (
 )
 
 from final_evaluation.mode_lock import file_lock, mode_lock
-from .evaluation_launch_files import installer_lock, launcher_logs, new_log
+from .evaluation_launch_files import installer_lock, launcher_logs, new_log, restore_windows_window
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOW_TITLE = "CLUE 최종 평가"
 MODES = {
     "evaluation": ("Evaluation Mode", "강의 평가 실행", ()),
     "scoring": ("Scoring Mode", "인간 블라인드 채점", ("--scoring",)),
@@ -39,7 +40,7 @@ class Launcher(QWidget):
         self.children = {}
         self.job = None
         self.attempted = set()
-        self.setWindowTitle("CLUE 최종 평가")
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(650, 400)
         layout = QVBoxLayout(self)
         title = QLabel("CLUE 최종 평가")
@@ -234,7 +235,12 @@ def main():
     app.setApplicationName("CLUE Evaluation Launcher")
     lock = file_lock(logs / "launcher.lock")
     if not lock.tryLock(0):
-        QMessageBox.information(None, "CLUE 최종 평가", "평가 런처가 이미 열려 있거나 로그 폴더를 잠글 수 없습니다.")
+        info = lock.getLockInfo()
+        pid = info[-3] if info else 0
+        if restore_windows_window(pid, WINDOW_TITLE):
+            log.info("Restored the existing evaluation launcher (PID %d).", pid)
+        else:
+            QMessageBox.information(None, WINDOW_TITLE, "평가 런처가 이미 열려 있거나 로그 폴더를 잠글 수 없습니다.")
         return 2
     try:
         window = Launcher()

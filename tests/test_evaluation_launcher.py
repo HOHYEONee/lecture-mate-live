@@ -17,9 +17,9 @@ from zipfile import ZipFile
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from final_evaluation.mode_lock import mode_lock
-from scripts import evaluation_environment as environment
+from scripts import evaluation_environment as environment, evaluation_launcher
 from scripts.evaluation_launch_files import installer_lock
-from scripts.evaluation_launcher import Launcher, MODES
+from scripts.evaluation_launcher import Launcher, MODES, WINDOW_TITLE
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,8 +138,23 @@ $script:events -join ','
                              "scripts/launch-evaluation.ps1", "scripts/evaluation_environment.py"):
                 shutil.copyfile(ROOT / relative, root / relative)
             (root / "scripts" / "evaluation_launcher.py").write_text(
-                "from pathlib import Path\nPath('gui-started.txt').write_text(str(Path.cwd()), encoding='utf-8')\n",
-                encoding="utf-8")
+                """from ctypes import Structure, byref, sizeof, windll, wintypes
+import json
+from pathlib import Path
+
+class StartupInfo(Structure):
+    _fields_ = [('cb', wintypes.DWORD),
+                *[(name, wintypes.LPWSTR) for name in ('reserved', 'desktop', 'title')],
+                *[(name, wintypes.DWORD) for name in ('x', 'y', 'width', 'height', 'cols', 'rows', 'fill', 'flags')],
+                ('show_window', wintypes.WORD), ('reserved_size', wintypes.WORD), ('reserved_data', wintypes.LPVOID),
+                *[(name, wintypes.HANDLE) for name in ('stdin', 'stdout', 'stderr')]]
+
+info = StartupInfo(cb=sizeof(StartupInfo))
+windll.kernel32.GetStartupInfoW(byref(info))
+Path('gui-started.txt').write_text(json.dumps({
+    'folder': str(Path.cwd()), 'starts_hidden': bool(info.flags & 1) and info.show_window == 0,
+}), encoding='utf-8')
+""", encoding="utf-8")
             wheels = root / "local wheels"
             wheels.mkdir()
             env = {**OFFSCREEN, "PIP_CONFIG_FILE": os.devnull, "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": wheels.as_uri()}
@@ -180,7 +195,9 @@ $script:events -join ','
                     if monotonic() >= deadline:
                         self.fail("The bootstrap process did not release its lock.")
                     sleep(.1)
-            self.assertEqual(Path(marker.read_text(encoding="utf-8")).resolve(), root.resolve())
+            started = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(Path(started["folder"]).resolve(), root.resolve())
+            self.assertFalse(started["starts_hidden"])
             self.assertEqual((root / ".venv312" / "pyvenv.cfg").stat().st_mtime_ns, baseline)
 
 
@@ -191,6 +208,21 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.launcher = Launcher(Path(self.directory.name))
         self.addCleanup(self.launcher.close)
+
+    def test_running_launcher_is_restored_from_its_qt_lock(self):
+        lock = evaluation_launcher.file_lock(self.launcher.logs / "launcher.lock")
+        self.assertTrue(lock.tryLock(0))
+        try:
+            with (patch.object(evaluation_launcher, "ROOT", self.launcher.root),
+                  patch.object(evaluation_launcher, "QApplication", return_value=self.app),
+                  patch.object(evaluation_launcher.logging, "basicConfig"),
+                  patch.object(evaluation_launcher, "restore_windows_window", return_value=True) as restore,
+                  patch.object(QMessageBox, "information") as message):
+                self.assertEqual(evaluation_launcher.main(), 2)
+                restore.assert_called_once_with(os.getpid(), WINDOW_TITLE)
+                message.assert_not_called()
+        finally:
+            lock.unlock()
 
     def test_four_modes_launch_as_child_processes_and_same_mode_is_blocked(self):
         @contextmanager
