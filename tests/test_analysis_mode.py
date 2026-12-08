@@ -236,11 +236,39 @@ class Calculations(unittest.TestCase):
         lectures = {key: Lecture({"run": {"settings": settings}}, key)
                     for key, settings in (("L01", old), ("L02", current))}
         result = audit_execution(lectures)
-        self.assertEqual(result.ineligible_lectures, {"L01", "L02"})
+        self.assertEqual(result.ineligible_lectures, {"L01"})
         self.assertEqual({row["setting"] for row in result.settings if row["comparison"] == "불일치"},
                          {"capture_resolution", "capture_region.width", "capture_region.height"})
-        self.assertTrue(any("L01=[1280,720]" in issue and "L02=[1120,630]" in issue for issue in result.issues))
+        self.assertTrue(any("L01=[1280,720]" in issue and "기준 [1120,630]" in issue for issue in result.issues))
         self.assertEqual(old["capture_resolution"], [1280, 720])
+
+    def test_official_evaluation_rejects_legacy_resolution_even_when_all_lectures_match(self):
+        settings = {**run_settings(), "capture_resolution": [1280, 720]}
+        lectures = {key: Lecture({"run": {"settings": settings}}, key) for key in ("L01", "L02", "L03", "L04")}
+        result = audit_execution(lectures)
+        self.assertEqual(result.ineligible_lectures, set(lectures))
+        self.assertEqual(len(result.issues), 1)
+        self.assertTrue(all(f"{key}=[1280,720]" in result.issues[0] for key in lectures))
+
+    def test_official_capture_resolution_uses_recorded_dimensions_and_rejects_unknown_or_conflicting_values(self):
+        settings = run_settings()
+        settings.pop("capture_resolution")
+        correct = {"width": 1120, "height": 630}
+        cases = (
+            ({**settings, "capture_region": correct}, set()),
+            ({**settings, "capture_region": {"width": 1120}}, {"L01"}),
+            (settings, {"L01"}),
+            ({**settings, "capture_region": {"width": 1280, "height": 720}}, {"L01"}),
+            ({**run_settings(), "capture_region": {**correct, "height": 720}}, {"L01"}),
+        )
+        for values, ineligible in cases:
+            with self.subTest(settings=values):
+                result = audit_execution({"L01": Lecture({"run": {"settings": values}}, "L01")})
+                self.assertEqual(result.ineligible_lectures, ineligible)
+                if result.issues and "capture_region" not in values:
+                    self.assertIn("캡처 해상도 N/A", result.issues[0])
+                    self.assertEqual(next(row for row in result.settings if row["setting"] == "capture_resolution")
+                                     ["comparison"], "N/A")
 
     def test_agreement_expected_confusion_and_degeneracy(self):
         result = agreement([(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)])
@@ -372,6 +400,8 @@ class EndToEnd(unittest.TestCase):
         for change, pattern in (
                 ({"llm": {**run_settings()["llm"], "model": "other-model"}}, r"llm\.model"),
                 ({"launch_interval_s": 2, "preprocess_s": 4}, r"preprocess_s"),
+                ({"capture_resolution": [1280, 720]}, r"캡처 해상도 불일치"),
+                ({"capture_resolution": None}, r"캡처 해상도 N/A"),
                 ({"mock": True}, "모의 API 사용")):
             with self.subTest(change=change):
                 target = root / f"noncomparable-{uuid4().hex}.zip"

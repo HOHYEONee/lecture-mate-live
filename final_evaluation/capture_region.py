@@ -13,7 +13,9 @@ from desktop_app.region_selector import RegionSelector
 from frame_processing.capture import MSSCapture
 from interface_spec.contracts import CaptureRegion
 
-WIDTH, HEIGHT = 1120, 630
+from . import CAPTURE_SIZE
+
+WIDTH, HEIGHT = CAPTURE_SIZE
 SIZE_LABEL = f"{WIDTH}×{HEIGHT}"
 BORDER, HANDLE_WIDTH, HANDLE_HEIGHT = 3, 104, 26
 

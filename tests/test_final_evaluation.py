@@ -21,6 +21,7 @@ from context_qa.llm import FakeLLM, ImagePart, LLMError, OpenAIClient, TextPart
 from context_qa.store import QAPair
 from core.session import SessionManager
 from desktop_app.disabled import DisabledAudioProcessor
+from final_evaluation import CAPTURE_SIZE
 from final_evaluation.conditions import prepare
 from final_evaluation.dataset import Dataset, QIDS, TYPES, Question
 from final_evaluation.runner import EvaluationRun, rotation
@@ -260,8 +261,9 @@ class RunTests(unittest.TestCase):
 
             rag.frozen_search_index = Mock(side_effect=record_corpus_ready)
             context = ContextQAService(on_context_available=journal.publish, rag=rag)
+            width, height = CAPTURE_SIZE
             frame = FrameProcessor(
-                backend=Mock(grab=lambda _: np.zeros((720, 1280, 3), np.uint8)),
+                backend=Mock(grab=lambda _: np.zeros((height, width, 3), np.uint8)),
                 classifier_factory=lambda: Mock(classify=lambda _: FrameType.VISUAL, runtime_settings={}),
                 interval_s=.06, on_observation=lambda observation: journal.observe(resources.session_dir, observation),
             )
@@ -269,7 +271,7 @@ class RunTests(unittest.TestCase):
             audio = DisabledAudioProcessor()
             llm = RetryLLM()
             context.start(resources.session_id, str(resources.session_dir), resources.output_queue, lambda _: None, errors.append)
-            frame.set_region(CaptureRegion(0, 0, 1280, 720))
+            frame.set_region(CaptureRegion(0, 0, *CAPTURE_SIZE))
             frame.start(resources.session_id, str(resources.session_dir), resources.clock, resources.output_queue, errors.append)
             audio.start(resources.session_id, resources.clock, resources.output_queue, errors.append)
             self.addCleanup(context.drain_and_stop)

@@ -3,9 +3,12 @@
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
+from .. import CAPTURE_SIZE
 from ..dataset import dumps
 
 
+CAPTURE_REGION_SIZE = ("capture_region.width", "capture_region.height")
+FIXED_CAPTURE_SETTINGS = {"capture_resolution": list(CAPTURE_SIZE), **dict(zip(CAPTURE_REGION_SIZE, CAPTURE_SIZE))}
 EXPERIMENT_SETTINGS = {
     "답변 생성": ("llm.provider", "llm.model", "llm.reasoning_effort", "llm.image_detail",
                  "llm.max_output_tokens", "llm.timeout_s", "mock"),
@@ -15,7 +18,7 @@ EXPERIMENT_SETTINGS = {
             "rag.rrf_k", "rag.rerank_candidates", "rag.top_k"),
     "STT": ("audio.enabled", "audio.backend", "audio.transcriber", "audio.model", "audio.language",
             "audio.sample_rate", "audio.period_s", "audio.overlap_s", "audio.boundary_holdback_ms"),
-    "캡처 및 맥락 선택": ("playback_speed", "capture_resolution", "capture_region.width", "capture_region.height",
+    "캡처 및 맥락 선택": ("playback_speed", *FIXED_CAPTURE_SETTINGS,
                       "capture_fps", "capture.interval_s",
                       "capture.jpeg_quality", "capture.format", "capture.backend", "capture.store_every_frame",
                       "capture.window_capture", "capture.classifier.model", "prompt_style.time_style",
@@ -73,19 +76,29 @@ def audit_execution(lectures, *, synthetic=False):
             values = {name: _get(run, path, UNRECORDED) for name, run in runs.items()}
             recorded = {name: value for name, value in values.items()
                         if value is not UNRECORDED and (value is not None or path in OPTIONAL_POLICIES)}
-            known = {dumps(_setting_identity(path, v)) for v in recorded.values()}
-            differs = len(known) > 1
+            if path in FIXED_CAPTURE_SETTINGS:
+                expected = FIXED_CAPTURE_SETTINGS[path]
+                mismatched = {name for name, value in recorded.items() if value != expected}
+                if mismatched:
+                    observed = ", ".join(f"{name}={_display(recorded[name])}" for name in values if name in mismatched)
+                    issues.append(f"캡처 해상도 불일치 · {path} · 기준 {_display(expected)} · {observed}")
+            else:
+                known = {dumps(_setting_identity(path, v)) for v in recorded.values()}
+                mismatched = set(recorded) if len(known) > 1 else set()
+                if mismatched:
+                    observed = ", ".join(f"{name}={_display(recorded.get(name))}" for name in values)
+                    issues.append(f"실행 설정 불일치 · {path} · {observed}")
             for name, value in values.items():
-                status = "불일치" if differs and name in recorded else "N/A" if value is UNRECORDED or value is None else "기록됨"
+                status = "불일치" if name in mismatched else "N/A" if value is UNRECORDED or value is None else "기록됨"
                 settings_rows.append({"lecture_id": name, "category": group, "setting": path,
                                       "value": None if value is UNRECORDED else value, "comparison": status})
-            if differs:
-                observed = ", ".join(f"{name}={_display(recorded.get(name))}" for name in values)
-                issues.append(f"실행 설정 불일치 · {path} · {observed}")
-                ineligible.update(recorded)
+            ineligible.update(mismatched)
 
     environments = []
     for name, run in runs.items():
+        if _get(run, "capture_resolution") is None and any(_get(run, path) is None for path in CAPTURE_REGION_SIZE):
+            ineligible.add(name)
+            issues.append(f"{name} · 캡처 해상도 N/A · capture_resolution 또는 영역 가로·세로 기록 필요")
         mock = _get(run, "mock")
         fake = (mock is True or _get(run, "llm.provider") == "FakeLLM"
                 or _get(run, "llm.model") in ("FakeLLM", "fake-llm"))
