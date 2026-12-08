@@ -17,35 +17,38 @@ WHISPER_CHECKPOINTS = {
 }
 
 
-def prepare_models(*, gpu: bool) -> None:
-    os.environ.setdefault("HF_HOME", str(MODEL_ROOT.parent / ".cache" / "huggingface"))
+def prepare_whisper(name: str) -> None:
     from huggingface_hub import snapshot_download
 
-    names = (GPU_WHISPER,) if gpu else (CPU_WHISPER,)
-    for name in names:
-        try:
-            local_whisper_model(name)
-        except FileNotFoundError:
-            pass
-        else:
-            print(f"{name} 로컬 가중치 재사용")
-            continue
-        repo, revision = WHISPER_CHECKPOINTS[name]
-        print(f"{name} 가중치를 준비합니다.", flush=True)
-        snapshot_download(repo, revision=revision, local_dir=MODEL_ROOT / name, allow_patterns=[
-            "config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
-        ])
+    try:
         local_whisper_model(name)
-    if gpu:
-        if all(has_model_file(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES):
-            print("PP-DocLayout_plus-L 로컬 가중치 재사용")
-        else:
-            print("PP-DocLayout_plus-L 가중치를 준비합니다.", flush=True)
-            snapshot_download("PaddlePaddle/PP-DocLayout_plus-L",
-                              local_dir=DEFAULT_MODEL_DIR, allow_patterns=list(MODEL_FILES))
-            missing = [name for name in MODEL_FILES if not has_model_file(DEFAULT_MODEL_DIR / name)]
-            if missing:
-                raise FileNotFoundError(f"PP-DocLayout_plus-L 모델 파일 누락 · {', '.join(missing)}")
+    except FileNotFoundError:
+        pass
+    else:
+        print(f"{name} 로컬 가중치 재사용")
+        return
+    repo, revision = WHISPER_CHECKPOINTS[name]
+    print(f"{name} 가중치를 준비합니다.", flush=True)
+    snapshot_download(repo, revision=revision, local_dir=MODEL_ROOT / name, allow_patterns=[
+        "config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
+    ])
+    local_whisper_model(name)
+
+
+def prepare_frame_model() -> None:
+    from huggingface_hub import snapshot_download
+
+    if all(has_model_file(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES):
+        print("PP-DocLayout_plus-L 로컬 가중치 재사용")
+        return
+    print("PP-DocLayout_plus-L 가중치를 준비합니다.", flush=True)
+    snapshot_download("PaddlePaddle/PP-DocLayout_plus-L", local_dir=DEFAULT_MODEL_DIR, allow_patterns=list(MODEL_FILES))
+    missing = [name for name in MODEL_FILES if not has_model_file(DEFAULT_MODEL_DIR / name)]
+    if missing:
+        raise FileNotFoundError(f"PP-DocLayout_plus-L 모델 파일 누락 · {', '.join(missing)}")
+
+
+def prepare_embedding() -> None:
     if default_embedding_is_ready():
         print("MiniLM 로컬 가중치 재사용")
     else:
@@ -53,6 +56,14 @@ def prepare_models(*, gpu: bool) -> None:
         SentenceTransformerEmbedder(revision=DEFAULT_EMBEDDING_REVISION).prepare()
         if not default_embedding_is_ready():
             raise FileNotFoundError("MiniLM 로컬 가중치가 완전하지 않습니다.")
+
+
+def prepare_models(*, gpu: bool) -> None:
+    os.environ.setdefault("HF_HOME", str(MODEL_ROOT.parent / ".cache" / "huggingface"))
+    prepare_whisper(GPU_WHISPER if gpu else CPU_WHISPER)
+    if gpu:
+        prepare_frame_model()
+    prepare_embedding()
 
 
 def main() -> int:

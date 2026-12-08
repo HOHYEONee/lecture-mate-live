@@ -3,24 +3,22 @@
     [switch]$SkipModels,
     [switch]$FromLauncher,
     [switch]$ModelsOnly,
+    [switch]$EvaluationCommon,
+    [switch]$EvaluationRuntime,
+    [switch]$RepairQt,
     [string]$PythonExecutable,
-    [string]$PaddleWheel
+    [string]$PaddleWheel,
+    [string]$LogPath
 )
 
 $ErrorActionPreference = 'Stop'
 $clueRoot = Split-Path -Parent $PSScriptRoot
 $cluePython = Join-Path $clueRoot '.venv312\Scripts\python.exe'
 $cluePythonw = Join-Path $clueRoot '.venv312\Scripts\pythonw.exe'
-$clueVersionCheck = "import struct, sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8 else 1)"
-
-function Test-CluePython([string]$Executable, [string[]]$LauncherArgs) {
-    if (-not (Get-Command $Executable -CommandType Application -ErrorAction SilentlyContinue)) { return $false }
-    & $Executable @LauncherArgs -c $clueVersionCheck 2>$null
-    return $LASTEXITCODE -eq 0
-}
+. (Join-Path $PSScriptRoot 'windows-python.ps1')
 
 function Initialize-ClueVenv {
-    if (Test-CluePython $cluePython) {
+    if (Test-CluePython $cluePython -Venv) {
         if (-not (Test-Path -LiteralPath $cluePythonw -PathType Leaf)) {
             Write-Host '가상환경의 Python 실행 파일을 복구합니다.'
             Invoke-CluePython -m venv --upgrade .venv312
@@ -28,20 +26,8 @@ function Initialize-ClueVenv {
         return
     }
 
-    $clueBase = $PythonExecutable
-    $clueBaseArgs = @()
+    $clueBase = Find-CluePython $PythonExecutable
     if (-not $clueBase) {
-        $clueBase = 'py.exe'
-        $clueBaseArgs = @('-3.12')
-        if (-not (Test-CluePython $clueBase $clueBaseArgs)) {
-            $cluePathPython = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
-            if ($cluePathPython -and $cluePathPython.Source -notlike '*\Microsoft\WindowsApps\*') {
-                $clueBase = $cluePathPython.Source
-                $clueBaseArgs = @()
-            }
-        }
-    }
-    if (-not (Test-CluePython $clueBase $clueBaseArgs)) {
         throw 'Python 3.12 x64를 찾을 수 없습니다. python.org에서 Python 3.12 x64와 Python Launcher를 설치한 뒤 다시 실행하세요.'
     }
     if (Test-Path -LiteralPath .venv312) {
@@ -50,7 +36,8 @@ function Initialize-ClueVenv {
         Write-Host "사용할 수 없는 가상환경을 $clueBackup 폴더에 보관했습니다."
     }
     Write-Host 'Python 3.12 가상환경을 만듭니다.'
-    & $clueBase @clueBaseArgs -m venv .venv312
+    $clueBaseArgs = $clueBase.Arguments
+    & $clueBase.Exe @clueBaseArgs -m venv .venv312
     if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 가상환경을 만들 수 없습니다. 설치 폴더 쓰기 권한과 디스크 여유 공간을 확인하세요.' }
 }
 
@@ -81,6 +68,7 @@ try {
     }
     if ($FromLauncher) {
         $clueLaunchLog = Join-Path $clueRoot 'clue-launch.log'
+        if ($LogPath) { $clueLaunchLog = $LogPath }
         $clueLogText = ''
         if (Test-Path -LiteralPath $clueLaunchLog) {
             $clueLogText = [IO.File]::ReadAllText($clueLaunchLog, [Text.Encoding]::Default)
@@ -89,13 +77,29 @@ try {
         [IO.File]::WriteAllText($clueLaunchLog, $clueLogText, [Text.UTF8Encoding]::new($true))
         Start-Transcript -LiteralPath $clueLaunchLog -Append | Out-Null
         $clueTranscribing = $true
-        $Host.UI.RawUI.WindowTitle = 'CLUE 설치'
+        if (-not $EvaluationRuntime) { $Host.UI.RawUI.WindowTitle = 'CLUE 설치' }
         [Console]::OutputEncoding = [Text.Encoding]::UTF8
         $env:PYTHONIOENCODING = 'utf-8'
         $env:PYTHONUNBUFFERED = '1'
-        Write-Host 'CLUE 환경을 준비합니다. 최초 설치는 라이브러리와 모델을 다운로드합니다.'
+        Write-Host '선택한 CLUE 환경을 준비합니다.'
     }
     Initialize-ClueVenv
+
+    if ($EvaluationCommon) {
+        Write-Host '평가 런처, 오프라인 채점 및 분석에 필요한 패키지를 준비합니다.'
+        $cluePipReady = & $cluePython -m scripts.evaluation_environment common
+        if ($LASTEXITCODE -ne 0 -or -not ($cluePipReady | ConvertFrom-Json).pip_ready) {
+            Invoke-CluePython -m ensurepip --upgrade
+        }
+        Invoke-CluePython -m pip install --disable-pip-version-check -r requirements-evaluation-common-win-py312.txt
+        if ($RepairQt) {
+            $clueQtPackages = & $cluePython -c "from importlib.metadata import version; names = ('PySide6', 'PySide6_Essentials', 'PySide6_Addons', 'shiboken6'); print('\n'.join(f'{name}=={version(name)}' for name in names))"
+            if ($LASTEXITCODE -ne 0) { throw '설치된 PySide6 구성 버전을 확인하지 못했습니다.' }
+            Invoke-CluePython -m pip install --disable-pip-version-check --force-reinstall --no-deps @clueQtPackages
+        }
+        Write-Host '공통 환경 설치를 완료했습니다.'
+        return
+    }
 
     $clueGpu = [bool]$PaddleWheel
     if (-not $CpuOnly -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
@@ -107,15 +111,20 @@ try {
     }
     if (-not $ModelsOnly) {
         Write-Host 'Python 패키지를 준비합니다.'
-        Invoke-CluePython -m pip install --upgrade pip
-        Invoke-CluePython -m pip install 'torch==2.14.1+cpu' --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+        if (-not $EvaluationRuntime) { Invoke-CluePython -m pip install --upgrade pip }
+        Invoke-CluePython -m pip install --disable-pip-version-check 'torch==2.14.1+cpu' --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
         Invoke-CluePython -m pip install -r requirements-integration-cpu-win-py312.txt
 
         if ($clueGpu) {
             Write-Host 'GPU 패키지를 준비합니다.'
             try {
                 $cluePaddle = $PaddleWheel
-                if (-not $cluePaddle) {
+                $cluePaddleReady = $false
+                if ($EvaluationRuntime -and -not $cluePaddle) {
+                    & $cluePython -m scripts.evaluation_environment paddle
+                    $cluePaddleReady = $LASTEXITCODE -eq 0
+                }
+                if (-not $cluePaddleReady -and -not $cluePaddle) {
                     $clueWheelName = 'paddlepaddle_gpu-3.3.1-cp312-cp312-win_amd64.whl'
                     $clueWheelCache = (New-Item -ItemType Directory -Force .cache/wheels).FullName
                     $cluePaddle = Join-Path $clueWheelCache $clueWheelName
@@ -129,7 +138,9 @@ try {
                         Move-Item -LiteralPath "$cluePaddle.part" -Destination $cluePaddle
                     }
                 }
-                Invoke-CluePython -m pip install --timeout 25 --retries 2 -c constraints-win-py312.txt $cluePaddle
+                if (-not $cluePaddleReady) {
+                    Invoke-CluePython -m pip install --timeout 25 --retries 2 -c constraints-win-py312.txt $cluePaddle
+                }
                 Invoke-CluePython -m pip install -r requirements-integration-win-py312.txt
                 Invoke-CluePython -c "from importlib.metadata import requires; assert 'nvidia-cudnn-cu12==9.9.0.52' in requires('paddlepaddle-gpu'), 'Paddle cu129 wheel required'"
             } catch {
@@ -139,7 +150,7 @@ try {
         Invoke-CluePython -m pip check
     }
 
-    if (-not $SkipModels) {
+    if (-not $SkipModels -and -not $EvaluationRuntime) {
         Write-Host '모델 파일을 준비합니다.'
         $clueModelArgs = @()
         if ($clueGpu) { $clueModelArgs += '--gpu' }

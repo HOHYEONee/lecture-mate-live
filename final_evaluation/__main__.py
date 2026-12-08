@@ -19,6 +19,9 @@ def main(argv=None) -> int:
     if not isfinite(args.launch_interval) or args.launch_interval <= 0:
         parser.error("--launch-interval must be a positive, finite number")
     from PySide6.QtWidgets import QApplication
+    from .mode_lock import show_mode
+
+    data_dir = args.data_dir.resolve()
 
     if args.scoring or args.claude or args.analysis:
         app = QApplication([sys.argv[0]])
@@ -26,18 +29,16 @@ def main(argv=None) -> int:
         if args.scoring:
             from .scoring.ui import HumanScoringPanel
 
-            window = HumanScoringPanel(args.data_dir.resolve())
+            return show_mode(app, data_dir, "scoring", lambda: HumanScoringPanel(data_dir))
         elif args.claude:
             from .scoring.claude_ui import ClaudePanel
 
-            window = ClaudePanel(args.data_dir.resolve())
+            return show_mode(app, data_dir, "claude", lambda: ClaudePanel(data_dir))
         else:
             from .analysis_mode.ui import AnalysisWindow
 
             app.setApplicationName("CLUE Analysis")
-            window = AnalysisWindow(args.data_dir.resolve())
-        window.show()
-        return app.exec()
+            return show_mode(app, data_dir, "analysis", lambda: AnalysisWindow(data_dir))
 
     from desktop_app.main import PrivateLogFormatter, configure_environment, ensure_standard_streams
 
@@ -51,9 +52,7 @@ def main(argv=None) -> int:
 
     app = QApplication([sys.argv[0]])
     app.setApplicationName("CLUE Final Evaluation")
-    window = EvaluationWindow(root, args.data_dir.resolve(), args.launch_interval)
-    window.show()
-    return app.exec()
+    return show_mode(app, data_dir, "evaluation", lambda: EvaluationWindow(root, data_dir, args.launch_interval))
 
 
 if __name__ == "__main__":

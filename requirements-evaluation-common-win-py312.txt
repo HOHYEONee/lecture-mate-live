@@ -1,0 +1,4 @@
+# Launcher and offline evaluation modes. No capture, models or API SDK.
+-c constraints-win-py312.txt
+PySide6>=6.6,<7
+python-dotenv==1.2.4
