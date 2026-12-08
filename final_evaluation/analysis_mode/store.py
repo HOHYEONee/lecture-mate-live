@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 import json
 from pathlib import Path
 from zipfile import BadZipFile
@@ -12,6 +13,7 @@ from ..dataset import TYPES, dumps
 from ..scoring.packages import ORIGINAL, TEAM, digest
 from ..scoring.store import components, scoring_rubric, valid_score
 from ..storage import connection, utc_now
+from .execution_settings import ExecutionAudit, audit_execution
 from .inputs import CLAUDE, HUMAN, link_scores, read_file, require, score_vector
 
 INVALID_INPUT = (OSError, RuntimeError, OverflowError, EOFError, BadZipFile, ValueError, TypeError,
@@ -25,6 +27,7 @@ class Lecture:
     humans: dict = field(default_factory=dict)
     claude: dict | None = None
     human_rows: dict = field(default_factory=dict)
+    human_hashes: dict = field(default_factory=dict)
     claude_rows: dict = field(default_factory=dict)
     issues: list = field(default_factory=list)
 
@@ -54,6 +57,12 @@ class Lecture:
                     aid = answer["answer_id"]
                     yield q, answer, left[aid], right[aid]
 
+    def grading_inputs(self, *scores):
+        return [{"evaluator_id": evaluator, "initial_score": score, "content_hash": self.human_hashes[evaluator],
+                 **{key: self.humans[evaluator][key]
+                    for key in ("evaluator_type", "scoring_id", "package_id", "package_hash")}}
+                for evaluator, score in zip(sorted(self.humans), scores, strict=True)]
+
 
 @dataclass
 class RunReview:
@@ -65,27 +74,43 @@ class RunReview:
     issues: list
     human_issues: list
     claude_configuration_consistent: bool
+    execution: ExecutionAudit
+    synthetic: bool
 
-    def consensus(self):
+    @cached_property
+    def _consensus(self):
+        records = []
         for lecture in self.lectures.values():
-            evaluators = sorted(lecture.humans)
             for q, answer, left, right in lecture.pairs():
                 a, b = score_vector(left, q), score_vector(right, q)
                 key = lecture.run_id + "/" + answer["answer_id"]
                 saved = self.decisions.get(key)
-                if saved and saved["grading_ids"] != [lecture.humans[e]["scoring_id"] for e in evaluators]:
+                if saved and saved.get("grading_inputs") != lecture.grading_inputs(a, b):
                     saved = None
-                yield key, lecture, q, answer, left, right, a, b, saved
+                records.append((key, lecture, q, answer, left, right, a, b, saved))
+        return records
+
+    def consensus(self):
+        return iter(self._consensus)
+
+    @cached_property
+    def stale_cases(self):
+        return {key for key, _, _, _, _, _, _, _, saved in self._consensus if key in self.decisions and saved is None}
+
+    @property
+    def human_confirmed(self):
+        return bool(self.version["human_at"] and not self.execution.issues and not self.stale_cases)
 
     def score(self, key, a, b, saved):
         if saved:
             return saved["scores"]
-        return a if a == b else None
+        return a if a == b and key not in self.stale_cases else None
 
     def blind_cases(self):
         """Only this allowlist is available to the adjudication screen."""
         for key, lecture, q, answer, left, right, a, b, saved in self.consensus():
-            if a == b and not saved and self.version["parent"] is None:
+            stale = key in self.stale_cases
+            if a == b and not saved and not stale and self.version["parent"] is None:
                 continue
             yield {
                 "key": key, "source": lecture.source, "lecture_id": lecture.lecture_id,
@@ -94,6 +119,7 @@ class RunReview:
                 "rubric": scoring_rubric(q), "answer": answer["answer"],
                 "evaluators": sorted(lecture.humans), "scores": (a, b), "notes": (left["note"], right["note"]),
                 "differences": {k: (a[k], b[k]) for k in a if a[k] != b[k]}, "decision": saved,
+                "requires_reconsensus": stale,
             }
 
     def progress(self):
@@ -110,8 +136,10 @@ class RunReview:
                              if q["question_type"] == TYPES[-1] and q["question_id"] not in extra_qs)
             scored = Counter(r["status"] for aid, r in lecture.claude_rows.items() if aid in base_ids)
             assessed = {aid: r for aid, r in lecture.claude_rows.items() if aid in base_ids}
+            eligible = int(bool(original["blind"]) and lecture.lecture_id not in self.execution.ineligible_lectures)
             counts = {
-                "lectures": 1, "official_lectures": int(bool(original["blind"])),
+                "lectures": 1, "official_lectures": eligible if not self.synthetic else 0,
+                "validated_lectures": eligible,
                 "questions": len(registered), "base_answers": sum(r["generation_failed"] is not None for r in base),
                 "internal_answers": sum(r["generation_failed"] is False and r["condition_id"] != "hovie" for r in base),
                 "hovie_base": sum(r["generation_failed"] is not None and r["condition_id"] == "hovie" for r in base),
@@ -128,12 +156,16 @@ class RunReview:
             rows.append({"lecture_id": lecture.lecture_id, "run_id": lecture.run_id, "owner_id": lecture.owner,
                          **counts, "hovie_missing_questions": missing, "issues": lecture.issues})
         cases = list(self.consensus())
-        totals["requires_consensus"] = sum(a != b for _, _, _, _, _, _, a, b, _ in cases)
-        totals["pending_consensus"] = sum(a != b and saved is None for _, _, _, _, _, _, a, b, saved in cases)
+        totals["requires_consensus"] = sum(a != b or key in self.stale_cases for key, _, _, _, _, _, a, b, _ in cases)
+        totals["pending_consensus"] = sum((a != b or key in self.stale_cases) and saved is None
+                                         for key, _, _, _, _, _, a, b, saved in cases)
+        totals["stale_consensus"] = len(self.stale_cases)
         claude_complete = (totals["claude_files"] == 4 and totals["claude_valid"] == 360
                            and self.claude_configuration_consistent
                            and all(r.claude["status"] == "complete" for r in self.lectures.values()))
-        if self.version["final_at"]:
+        if self.version["human_at"] and not self.human_confirmed:
+            stage = "잠정 결과 · 기존 확정 재검증 필요"
+        elif self.version["final_at"]:
             stage = "최종 분석 확정"
         elif self.version["human_at"]:
             stage = "인간 평가 확정 · " + ("Claude 교차 평가 완료" if claude_complete else "Claude 교차 평가 일부 미완료")
@@ -143,14 +175,19 @@ class RunReview:
             stage = "잠정 결과 · 데이터 검증 완료"
         else:
             stage = "잠정 결과 · 데이터 수집 중"
-        return {"stage": stage, "totals": dict(totals), "lectures": rows, "issues": self.issues,
+        alerts = list(self.issues)
+        if self.stale_cases:
+            alerts.append(f"최초 채점 출처 재확인이 필요한 합의 {len(self.stale_cases)}건이 있습니다.")
+        return {"stage": stage, "totals": dict(totals), "lectures": rows, "issues": alerts,
                 "human_issues": self.human_issues, "claude_complete": claude_complete,
-                "claude_configuration_consistent": self.claude_configuration_consistent}
+                "claude_configuration_consistent": self.claude_configuration_consistent,
+                "execution_issues": self.execution.issues}
 
 
 class AnalysisStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, synthetic: bool = False):
         self.path = path
+        self.synthetic = synthetic
         path.parent.mkdir(parents=True, exist_ok=True)
         with connection(path) as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -175,6 +212,10 @@ class AnalysisStore:
                 CREATE TABLE IF NOT EXISTS decision (
                     revision INTEGER NOT NULL REFERENCES revision, answer_key TEXT NOT NULL, data TEXT NOT NULL,
                     PRIMARY KEY (revision, answer_key)
+                );
+                CREATE TABLE IF NOT EXISTS superseded_decision (
+                    id INTEGER PRIMARY KEY, revision INTEGER NOT NULL REFERENCES revision, answer_key TEXT NOT NULL,
+                    data TEXT NOT NULL, superseded_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS export (
                     id INTEGER PRIMARY KEY, revision INTEGER NOT NULL REFERENCES revision, created_at TEXT NOT NULL,
@@ -328,6 +369,7 @@ class AnalysisStore:
             if payload["kind"] == HUMAN:
                 lecture.humans[payload["evaluator_id"]] = payload
                 lecture.human_rows[payload["evaluator_id"]] = scores
+                lecture.human_hashes[payload["evaluator_id"]] = row["content_hash"]
             else:
                 lecture.claude, lecture.claude_rows = payload, scores
         if len(lectures) != 4 or {lec.owner for lec in lectures.values()} != set(TEAM):
@@ -346,10 +388,13 @@ class AnalysisStore:
                             "prompt_version", "prompt_hash")}) for lec in lectures.values() if lec.claude}
         if len(configurations) > 1:
             issues.append("Claude 모델·설정 또는 표준 프롬프트가 실행마다 다릅니다. 교차 검증은 탐색적 결과입니다.")
+        execution = audit_execution(lectures, synthetic=self.synthetic)
+        human_issues.extend(execution.issues)
         for row in sources:
             row["active"] = chosen.get(row["slot"]) == row["sha"]
         return RunReview(version, lectures, sources, selected, decisions,
-                         list(dict.fromkeys(issues + human_issues)), human_issues, len(configurations) <= 1), chosen
+                         list(dict.fromkeys(issues + human_issues)), human_issues, len(configurations) <= 1,
+                         execution, self.synthetic), chosen
 
     def review(self, version_id):
         with connection(self.path, read_only=True) as db:
@@ -380,7 +425,12 @@ class AnalysisStore:
             lecture = review.lectures[case["lecture_id"]]
             data = {"scores": values, "reason": reason.strip(), "operator": operator,
                     "confirmed": sorted(confirmed), "decided_at": utc_now(),
-                    "grading_ids": [lecture.humans[e]["scoring_id"] for e in case["evaluators"]]}
+                    "grading_ids": [lecture.humans[e]["scoring_id"] for e in case["evaluators"]],
+                    "grading_inputs": lecture.grading_inputs(*case["scores"])}
+            db.execute("""
+                INSERT INTO superseded_decision (revision, answer_key, data, superseded_at)
+                    SELECT revision, answer_key, data, ? FROM decision WHERE revision=? AND answer_key=?
+            """, (utc_now(), version_id, key))
             db.execute("INSERT OR REPLACE INTO decision VALUES (?, ?, ?)", (version_id, key, dumps(data)))
 
     def freeze_humans(self, version_id):
@@ -395,7 +445,7 @@ class AnalysisStore:
     def freeze_final(self, version_id):
         with self._write() as db:
             review, chosen = self._review(db, version_id)
-            require(review.version["human_at"] and not review.version["final_at"],
+            require(review.human_confirmed and not review.version["final_at"],
                     "인간 평가가 확정된 상태에서 최종 분석을 한 번 확정할 수 있습니다.")
             db.execute("UPDATE revision SET final_at=?, final_pin=? WHERE id=?", (utc_now(), dumps(chosen), version_id))
 
@@ -422,14 +472,18 @@ class AnalysisStore:
                 WITH RECURSIVE lineage(id, parent) AS (
                     SELECT id, parent FROM revision WHERE id=?
                     UNION ALL SELECT revision.id, revision.parent FROM revision JOIN lineage ON revision.id=lineage.parent
+                ), history AS (
+                    SELECT revision, answer_key, data, superseded_at FROM superseded_decision
+                    UNION ALL SELECT revision, answer_key, data, NULL FROM decision
                 )
-                SELECT decision.*, revision.human_at FROM decision
-                    JOIN lineage ON lineage.id=decision.revision
-                    JOIN revision ON revision.id=decision.revision
-                    ORDER BY decision.revision, decision.answer_key
+                SELECT history.*, revision.human_at FROM history
+                    JOIN lineage ON lineage.id=history.revision
+                    JOIN revision ON revision.id=history.revision
+                    ORDER BY history.revision, history.answer_key, history.superseded_at IS NULL, history.superseded_at
             """, (revision,))
             return [{"revision": row["revision"], "answer_key": row["answer_key"],
-                     "confirmed_at": row["human_at"], **json.loads(row["data"])} for row in rows]
+                     "confirmed_at": row["human_at"] if not row["superseded_at"] else None,
+                     "superseded_at": row["superseded_at"], **json.loads(row["data"])} for row in rows]
 
     def log_export(self, version, path, checksum, settings):
         with self._write() as db:

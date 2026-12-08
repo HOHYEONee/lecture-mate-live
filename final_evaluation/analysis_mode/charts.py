@@ -18,6 +18,7 @@ COLORS = {"full": "#214d73", "recent_window": "#b56631", "hovie_5s": "#247d70", 
 TYPE_ABBR = ("예시 이유", "풀이 비교", "유사 문제", "시각 정보", "과거·연속", "최신·참조")
 TYPE_EN = ("Examples", "Methods", "Generation", "Visual", "History", "Current")
 SIZE = (1000, 650)
+QUALITY_SAMPLE = {"exact_pct": "qa_n", "normalized_quality_pct": "valid_questions"}
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Chart:
     mode: str
     rows: list
     percentage: bool = False
+    basis: str = ""
 
 
 def catalogue(data, language="ko"):
@@ -37,13 +39,13 @@ def catalogue(data, language="ko"):
     charts = []
     titles = dict(zip(TYPES, TYPE_EN if english else TYPE_ABBR))
 
-    def add(path, ko, en, unit, rows, *, mode="bar", pct=False):
+    def add(path, ko, en, unit, rows, *, mode="bar", pct=False, basis=""):
         rows = list(rows)
         if rows:
-            charts.append(Chart(path, choose(ko, en), unit, mode, rows, pct))
+            charts.append(Chart(path, choose(ko, en), unit, mode, rows, pct, basis))
 
-    def row(label, series, value, n=None):
-        return {"label": label, "series": series, "value": value, "n": n}
+    def row(label, series, value, n):
+        return {"label": label, "series": series, "value": value, "n": n if value is not None else 0}
 
     preferred_scope = data["settings"]["filters"]["scope"] or "base"
     reliability = [r for r in tables["reliability"] if r["group"] == "lecture" and r["question_type"] == "all"
@@ -76,23 +78,37 @@ def catalogue(data, language="ko"):
     for metric, stem, title in (("exact_pct", "accuracy", ("완전 정답률", "Exact accuracy")),
                                 ("normalized_quality_pct", "quality", ("평균 품질", "Mean quality"))):
         add(f"realtime/latest-{stem}", f"최신 맥락 공통 문항 · {title[0]}", f"Matched current context · {title[1]}", "%",
-            (row(LABELS[r["condition"]], r["condition"], r[metric], r["valid_questions"])
+            (row(LABELS[r["condition"]], r["condition"], r[metric], r[QUALITY_SAMPLE[metric]])
              for r in tables["hovie_additional"]), pct=True)
     add("realtime/hovie-score-change", "문항별 Hovie 30초−5초 점수 변화", "Paired Hovie 30 s minus 5 s", choose("점", "Score"),
         (row(f"{r['lecture_id']}/{r['question_id']}", "hovie_30s", r["hovie_30_minus_5"], 1)
          for r in tables["hovie_deltas"]))
-    overall = [r for r in tables["latency"] if "lecture_id" not in r and "sample_kind" not in r]
+    latest_timing = [r for r in tables["hovie_latest_latency"] if "lecture_id" not in r]
+    for metric, slug, ko, en, basis in (
+            ("first_response_s", "first-response", "첫 응답", "first response",
+             choose("Full은 실제 조건 시작 기준 · Hovie는 질문 후 수동 계측", "Full: condition start · Hovie: timed after submission")),
+            ("total_response_s", "completion", "완료", "completion",
+             choose("Full은 실제 조건 시작 기준 · Hovie는 질문 후 수동 계측", "Full: condition start · Hovie: timed after submission")),
+            ("question_wait_s", "question-wait", "질문 전 대기", "wait before submission",
+             choose("Hovie가 질문을 보내기 전에 기록한 대기", "Recorded Hovie wait before submitting the question"))):
+        add(f"realtime/latest-{slug}", f"최신 맥락 · {ko} 중앙값", f"Current context · median {en}", "s",
+            (row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]) for r in latest_timing
+             if r["metric"] == metric and (metric != "question_wait_s" or r["condition"] != "full")), basis=basis)
+    overall = [r for r in tables["latency"] if r["condition"] != "hovie_30s"
+               and "lecture_id" not in r and "sample_kind" not in r]
+    base_basis = choose("기본 평가 · 내부 조건 시작 / Hovie 질문 후 수동 계측",
+                        "Base evaluation · internal condition start / Hovie timed after submission")
     for metric, scope, title in (("first_response_s", "first-response", ("첫 응답", "First response")),
                                  ("total_response_s", "completion", ("응답 완료", "Completion"))):
         timing = [r for r in overall if r["metric"] == metric]
         add(f"efficiency/{scope}-median", f"{title[0]} · 중앙값", f"{title[1]} · Median", "s",
-            (row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]) for r in timing))
+            (row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]) for r in timing), basis=base_basis)
         add(f"efficiency/{scope}-distribution", f"{title[0]} · 응답시간 분포", f"{title[1]} · Response time distribution", "s",
             ({**row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]),
-              **{k: r[k] for k in ("min", "q1", "q3", "max")}} for r in timing), mode="box")
+              **{k: r[k] for k in ("min", "q1", "q3", "max")}} for r in timing), mode="box", basis=base_basis)
         add(f"efficiency/{scope}-mean-p95", f"{title[0]} · 평균 및 P95", f"{title[1]} · Mean and P95", "s",
             (row(LABELS[r["condition"]], f"{r['condition']}:{column}", r[column], r["count"])
-             for r in timing for column in ("mean", "p95")))
+             for r in timing for column in ("mean", "p95")), basis=base_basis)
     add("efficiency/context-preparation", "Full / Baseline 맥락 처리 평균", "Full / Baseline mean context processing", "s",
         (row(LABELS[r["condition"]], r["condition"], r["mean"], r["count"]) for r in overall
          if r["metric"] == "context_s" and r["condition"] in ("full", "recent_window")))
@@ -141,7 +157,7 @@ def catalogue(data, language="ko"):
     for metric, path, ko, en in (("exact_pct", "exact", "완전 정답률", "Exact accuracy"),
                                   ("normalized_quality_pct", "quality", "통합 품질", "Normalized quality")):
         add(f"claude/{path}", f"인간과 Claude · 공통 문항 {ko}", f"Human and Claude · matched {en}", "%",
-            (row(LABELS[r["condition"]], r["rater"], r[metric], r["valid_questions"])
+            (row(LABELS[r["condition"]], r["rater"], r[metric], r[QUALITY_SAMPLE[metric]])
              for r in tables["claude_ranking"]), pct=True)
     compared = [r for r in tables["claude_validation"] if r["comparison"] == "consensus" and r["component"] == "score"
                 and r["scope"] == preferred_scope]
@@ -199,6 +215,13 @@ def _fmt(value):
     return f"{value:,.3g}" if abs(value) >= 1000 or 0 < abs(value) < .01 else f"{value:.2f}".rstrip("0").rstrip(".")
 
 
+def sample_caption(chart, en):
+    if chart.mode == "line":
+        return "n per series" if en else "계열별 유효 관측 n"
+    sizes = {r["n"] for r in chart.rows}
+    return f"n={next(iter(sizes))}" if len(sizes) == 1 else ("n per comparison" if en else "비교별 유효 n")
+
+
 def paint(p, chart, *, language, status):
     w, h = SIZE
     en = language == "en"
@@ -212,7 +235,7 @@ def paint(p, chart, *, language, status):
     _text(p, chart.title, 30, 22, w - 60, 43)
     p.setFont(plot_font(15))
     _text(p, status, 32, 67, w - 72, 22)
-    _text(p, chart.unit, 32, 99, 600, 22)
+    _text(p, " · ".join(filter(None, (chart.unit, sample_caption(chart, en), chart.basis))), 32, 99, w - 68, 22)
     if chart.mode == "heat":
         _heat(p, chart, en)
         return
@@ -235,7 +258,7 @@ def paint(p, chart, *, language, status):
     if chart.mode == "line":
         _line(p, labels, series, lookup, high, en)
         return
-    left, right, top, bottom = 205, 912, 134, 512
+    left, right, top, bottom = 218, 867, 134, 512
     plot_span = max(high - low, 1e-10)
     x_for = lambda value: left + (value - low) * (right - left) / plot_span
     for index in range(6):
@@ -246,12 +269,17 @@ def paint(p, chart, *, language, status):
         p.setPen(QColor("#34485b"))
         _text(p, _fmt(tick), x - 39, bottom + 5, 78, 26, Qt.AlignmentFlag.AlignCenter)
     band = (bottom - top) / len(labels)
+    variable_sizes = len({r["n"] for r in chart.rows}) > 1
     for i, label in enumerate(labels):
         center = top + band * (i + .5)
         p.setPen(QColor("#233b50"))
         p.setFont(plot_font(15 if band >= 15 else 11))
-        _text(p, label, 26, center - 10, left - 38, 20, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         relevant = [lookup[label, s] for s in series if (label, s) in lookup]
+        sizes = {r["n"] for r in relevant}
+        series_sizes = variable_sizes and len(sizes) > 1
+        category_label = f"{label} · n={next(iter(sizes))}" if variable_sizes and not series_sizes else label
+        _text(p, category_label, 18, center - 10, left - 29, 20,
+              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if all(r["value"] is None for r in relevant):
             _text(p, "N/A", x_for(0) + 5, center - 10, 100, 20)
             continue
@@ -260,8 +288,10 @@ def paint(p, chart, *, language, status):
         for j, r in enumerate(relevant):
             value = r["value"]
             y = center if chart.mode == "stack" else center + (j - (len(relevant) - 1) / 2) * bar_height
+            sample = f" · n={r['n']}" if series_sizes else ""
             if value is None:
-                _text(p, "N/A", x_for(0) + 4, y - 8, 70, 16)
+                p.setPen(QColor("#233b50"))
+                _text(p, "N/A" + sample, x_for(0) + 4, y - 8, 112, 16)
                 continue
             color = _color(r["series"])
             if chart.mode == "box":
@@ -278,13 +308,15 @@ def paint(p, chart, *, language, status):
                         p.setPen(QColor("white"))
                         _text(p, _fmt(value), x0, y - 8, x1 - x0, 16, Qt.AlignmentFlag.AlignCenter)
                     stack += value
-                elif bar_height >= 10:
+                elif bar_height >= 10 or series_sizes:
+                    if bar_height < 13:
+                        p.setFont(plot_font(max(9, int(bar_height))))
                     p.setPen(QColor("#233b50"))
-                    _text(p, _fmt(value), x1 + 4, y - 8, 75, 16)
+                    _text(p, _fmt(value) + sample, x1 + 4, y - 8, w - x1 - 10, 16)
     _legend(p, series, en)
 
 
-def _legend(p, series, en):
+def _legend(p, series, en, *, sizes=None):
     terms = {"complete": ("완전", "Complete"), "partial": ("부분", "Partial"), "wrong": ("오답", "Wrong"),
              "win": ("승", "Win"), "tie": ("무", "Tie"), "loss": ("패", "Loss"),
              "human": ("인간", "Human"), "claude": ("Claude", "Claude"),
@@ -297,6 +329,8 @@ def _legend(p, series, en):
         label = LABELS.get(base, terms.get(base, (base, base))[int(en)])
         if sep:
             label = f"{label} · {terms.get(detail, (detail, detail))[int(en)]}"
+        if sizes is not None:
+            label += f" · n={sizes[value]}"
         x, y = 33 + i % 6 * 156, 552 + i // 6 * 23
         p.fillRect(QRectF(x, y + 6, 10, 10), _color(value))
         p.setPen(QColor("#233b50"))
@@ -327,7 +361,8 @@ def _line(p, labels, series, lookup, high, en):
                     p.drawLine(prev, point)
                 p.drawEllipse(point, 3, 3)
             prev, prev_group = point, group
-    _legend(p, series, en)
+    _legend(p, series, en, sizes={s: sum(r["n"] for (label, series_id), r in lookup.items() if series_id == s)
+                                 for s in series})
 
 
 def _heat(p, chart, en):
@@ -370,6 +405,7 @@ def write_chart(chart, root: Path, *, language="ko", status=""):
     generator.setSize(QSize(*SIZE))
     generator.setViewBox(QRectF(0, 0, *SIZE))
     generator.setTitle(chart.title)
+    generator.setDescription(" · ".join(filter(None, (chart.unit, sample_caption(chart, language == "en"), chart.basis))))
     painter = QPainter(generator)
     try:
         if not painter.isActive():

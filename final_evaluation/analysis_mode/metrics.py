@@ -11,6 +11,7 @@ from session_analyzer.analysis import stats
 from ..dataset import QIDS, TYPES
 from ..scoring.store import SUBSCORES, components, scoring_rubric
 from ..storage import CONDITIONS
+from .execution_settings import TIMING_LIMITATION
 from .inputs import score_vector
 from .resources import performance
 
@@ -325,19 +326,21 @@ def claude_analysis(rows):
     }
 
 
-def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED, synthetic=False):
+def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED):
     progress = review.progress()
-    confirmed = review.version["human_at"] is not None
+    confirmed = review.human_confirmed
     types = Counter(q["question_type"] for lec in review.lectures.values()
                     for q in lec.original["run"]["dataset"]["questions"])
     issues = list(progress["issues"])
     tables = {
         "progress": progress["lectures"], "data_quality": [{"issue": issue} for issue in issues],
+        "execution_settings": review.execution.settings, "execution_environment": review.execution.environments,
         "question_counts": [{"question_type": q, "actual": types[q], "target": 10} for q in TYPES],
         "reliability": reliability(review, filters if confirmed else Filters()), "incomplete_runs": incomplete_runs(review),
     }
-    result = {"status": progress["stage"], "synthetic": synthetic, "human_confirmed": confirmed,
-              "analysis_final": review.version["final_at"] is not None, "progress": progress, "tables": tables,
+    result = {"status": progress["stage"], "synthetic": review.synthetic, "human_confirmed": confirmed,
+              "analysis_final": confirmed and review.version["final_at"] is not None, "progress": progress, "tables": tables,
+              "timing_limitation": TIMING_LIMITATION,
               "settings": {"filters": filters.values(), "bootstrap_repetitions": repetitions, "bootstrap_seed": seed,
                            "bootstrap_method": "question pairs stratified by lecture; percentile (linear)"}}
     if not confirmed:
@@ -348,7 +351,7 @@ def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED, synthetic=Fa
     scope = [r for r in rows if r["scope"] == "base"]
     vector = "system_vector" if filters.rater == "human" else "claude_system_vector"
     score = "system_score" if filters.rater == "human" else "claude_system_score"
-    perf = performance(review, rows, distribution, matched)
+    perf = performance(review, rows, distribution, matched, latest_conditions=LATEST)
     timing = perf["latency_rows"]
     tables.update(perf)
     tables.update(claude_analysis(rows))
@@ -398,7 +401,7 @@ def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED, synthetic=Fa
     tables["statistics"] = ci
     full = quality([r for r in scope if r["condition"] == "full"], score)
     qa = full["exact_pct"]
-    official = qa is not None and filters == Filters() and full["qa_n"] == 50
+    official = not review.synthetic and qa is not None and filters == Filters() and full["qa_n"] == 50
     tables["objectives"] = [
         {"metric": "Full 일반 완전 정답률", "target": 80, "unit": "%", "measured": qa, "n": full["qa_n"],
          "basis": "인간 확정 일반 50문항", "status": ("달성" if qa >= 80 else "미달성") if official else "검증 필요"},
@@ -420,6 +423,6 @@ def incomplete_runs(review):
         failures = [r for r in original["answer_map"] if r["generation_failed"] is True]
         rows.append({"run_id": original["run_id"], "lecture_id": original["lecture_id"],
                      "sha256": src["sha"], "status": original["run"]["status"], "confirmed_failures": len(failures),
-                     "failure_rows": failures if review.version["human_at"] else None,
+                     "failure_rows": failures if review.human_confirmed else None,
                      "diagnostic_count": len(original["run"]["diagnostics"]), "selected": src["active"]})
     return rows

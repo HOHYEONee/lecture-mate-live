@@ -24,6 +24,8 @@ STEP 2와 STEP 3의 변경 사항은 각 개발 작업을 검증한 직후 `eval
 
 Analysis Mode는 Python 3.12와 기존 PySide6 환경에서 실행된다. 온라인 모델, API 키, GPU가 필요 없는 별도 경로다. `--data-dir`에는 팀장 분석 작업 폴더를 지정한다. 공식 결과의 조건별 분석은 인간 채점과 합의를 확정한 후 공개된다.
 
+팀장은 원본을 모아 강의별 생성 모델, 코드 해시, SSIM·RAG·STT, 캡처·맥락 처리, 전처리·실행·재시도 설정을 확인한다. 서로 다른 핵심 설정으로 실행한 자료와 모의 API 자료는 공식 확정이 제한된다. CPU/GPU 등 기록된 하드웨어 차이는 응답시간 해석에 반영한다. [실행 설정 검증](analysis-mode.md#공식-실행-설정-확인)
+
 ## 실행 및 등록
 
 Windows x64의 Python 3.12, CLUE 공용 GPU 런타임과 모델을 [Windows 설치 안내](../INSTALL-dependencies-win-py312.md)에 따라 준비한다. 저장소 루트에서 실행한다.

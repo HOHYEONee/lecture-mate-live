@@ -49,7 +49,9 @@ def banner(data, language="ko"):
 
 def _overview(data):
     counts = data["progress"]["totals"]
-    return [{"metric": "상태", "value": banner(data)}, *({"metric": k, "value": v} for k, v in counts.items())]
+    return [{"metric": "상태", "value": banner(data)},
+            {"metric": "응답시간 해석", "value": data["timing_limitation"]},
+            *({"metric": k, "value": v} for k, v in counts.items())]
 
 
 def _score_view(rows, source):
@@ -86,7 +88,8 @@ def _lecture_sheets(lecture, data):
         "08_Frames_Storage": sheet("frames_storage"), "09_Errors_Retries": sheet("stability_rows", "attempts", "error_events"),
         "10_Summary": sheet("lectures") + [r for r in tables["reliability"] if r["group"] == "lecture"
                                            and r["identity"] == lecture.lecture_id],
-        "11_Hovie_Additional": [r for r in rows if r["scope"] == "additional"] + sheet("hovie_deltas", "hovie_missing"),
+        "11_Hovie_Additional": [r for r in rows if r["scope"] == "additional"] + sheet(
+            "hovie_deltas", "hovie_missing", "hovie_latest_latency", "hovie_latest_latency_rows"),
     }
 
 
@@ -102,11 +105,12 @@ def _full_sheets(data):
         "08_Latency": sheet("latency"), "09_Tokens_Cost": sheet("tokens_cost", "token_savings"),
         "10_Frames_Storage": sheet("frame_summary", "frames_storage"), "11_Reliability": sheet("reliability"),
         "12_Claude_Validation": sheet("claude_validation", "claude_ranking", "claude_coverage"),
-        "13_Hovie_Additional": sheet("hovie_additional", "hovie_deltas", "hovie_missing"),
+        "13_Hovie_Additional": sheet("hovie_additional", "hovie_deltas", "hovie_missing", "hovie_latest_latency"),
         "14_Statistics": sheet("statistics"), "15_Objectives": sheet("objectives"),
         "16_Errors_Retries": sheet("stability", "attempts", "error_events"),
         "17_Raw_Results": sheet("raw_results"), "18_Consensus_Log": sheet("consensus_log"),
-        "19_Data_Quality": sheet("progress", "data_quality", "incomplete_runs"), "20_Metric_Definitions": DEFINITIONS,
+        "19_Data_Quality": sheet("progress", "data_quality", "execution_settings", "execution_environment",
+                                 "incomplete_runs"), "20_Metric_Definitions": DEFINITIONS,
     }
 
 
@@ -134,14 +138,16 @@ def summary(data):
                       "참고했으며, Hovie는 외부 서비스 비교입니다.", ""])
         for key in ("experiment1", "experiment2"):
             lines += [f"### {'멀티모달 맥락 활용 효과' if key == 'experiment1' else '기존 시스템 대비 성능'}", "",
-                      "| 조건 | 일반 완전 정답률 (%) | 일반 n | 유사 문제 품질 (%) | 통합 품질 (%) |",
-                      "|---|---:|---:|---:|---:|",
+                      "| 조건 | 일반 완전 정답률 (%) | 일반 n | 유사 문제 품질 (%) | 생성 n | 통합 품질 (%) | 전체 n |",
+                      "|---|---:|---:|---:|---:|---:|---:|",
                       *(f"| {LABELS[r['condition']]} | {_fmt(r['exact_pct'])} | {r['qa_n']} | "
-                        f"{_fmt(r['generated_quality_pct'])} | {_fmt(r['normalized_quality_pct'])} |" for r in t[key]),
+                        f"{_fmt(r['generated_quality_pct'])} | {r['generated_n']} | {_fmt(r['normalized_quality_pct'])} | "
+                        f"{r['valid_questions']} |" for r in t[key]),
                       "", f"[완전 정답률 그래프](charts/{key}/exact-accuracy.png)", ""]
         lines.extend(f"- Full vs {LABELS[r['right']]} · 정확도 {_fmt(r['accuracy_difference_pp'])} %p "
                      f"(일반 n={r['qa_n']}) · 승/무/패 {r['wins']}/{r['ties']}/{r['losses']} (n={r['n']}) · "
-                     f"첫 응답/완료 평균 차이 {_fmt(r['first_response_s_difference'])}/{_fmt(r['total_response_s_difference'])}초"
+                     f"첫 응답 평균 차이 {_fmt(r['first_response_s_difference'])}초 (n={r['first_response_s_pairs']}) · "
+                     f"완료 평균 차이 {_fmt(r['total_response_s_difference'])}초 (n={r['total_response_s_pairs']})"
                      for r in t["paired_comparison"])
         lines += ["", "강의별 층화 95% 신뢰구간", "",
                   *(f"- {r['condition']} · {r['metric']} {_fmt(r['estimate'])} "
@@ -149,11 +155,15 @@ def summary(data):
                     for r in t["statistics"] if r["condition"].startswith("full"))]
         lines += ["", "## 최신 맥락 추가 실험", "",
                   f"세 조건의 공통 문항 {len(t['hovie_deltas'])}개. 5초와 30초는 실험에서 정한 시간 조건입니다.", "",
-                  *(f"- {LABELS[r['condition']]} · 완전 정답률 {_fmt(r['exact_pct'])}% · "
-                    f"품질 {_fmt(r['normalized_quality_pct'])}%" for r in t["hovie_additional"]),
+                  *(f"- {LABELS[r['condition']]} · 완전 정답률 {_fmt(r['exact_pct'])}% (n={r['qa_n']}) · "
+                    f"품질 {_fmt(r['normalized_quality_pct'])}% (n={r['valid_questions']})" for r in t["hovie_additional"]),
+                  *(f"- {LABELS[r['condition']]} · {r['metric']} 중앙값 {_fmt(r['median'])} s "
+                    f"(n={r['count']}) · {r['measurement_basis']}" for r in t["hovie_latest_latency"]
+                    if "lecture_id" not in r and (r["metric"] != "question_wait_s" or r["condition"] != "full")),
                   "", "## 시스템 효율성과 목표", "",
                   *(f"- {LABELS[r['condition']]} · {r['metric']} 중앙값 {_fmt(r['median'])} s, P95 {_fmt(r['p95'])} s "
-                    f"(n={r['count']})" for r in t["latency"] if "lecture_id" not in r and "sample_kind" not in r
+                    f"(n={r['count']}) · {r['measurement_basis']}" for r in t["latency"]
+                    if "lecture_id" not in r and "sample_kind" not in r
                     and r["metric"] in ("first_response_s", "total_response_s")),
                   *(f"- {r['metric']} · Full−Baseline 합계 차이 {_fmt(r['full_minus_baseline_sum'])} · "
                     f"절감률 {_fmt(r['savings_pct'])}% (대응 n={r['n']})" for r in t["token_savings"]),
@@ -172,15 +182,17 @@ def summary(data):
                     f"κ {_fmt(r['cohen_kappa'])} · 이차 가중 κ {_fmt(r['quadratic_kappa'])} (n={r['n']})"
                     for r in t["claude_validation"] if r["group"] == "combined"),
                   "", "공통 문항 조건별 순위", "",
-                  "| 조건 | 평가 | 완전 정답률 순위 | 통합 품질 순위 | 공통 n |",
-                  "|---|---|---:|---:|---:|",
+                  "| 조건 | 평가 | 완전 정답률 순위 | 일반 공통 n | 통합 품질 순위 | 전체 공통 n |",
+                  "|---|---|---:|---:|---:|---:|",
                   *(f"| {LABELS[r['condition']]} | {r['rater']} | {_fmt(r['exact_pct_rank'])} | "
-                    f"{_fmt(r['normalized_quality_pct_rank'])} | {r['valid_questions']} |" for r in t["claude_ranking"])]
+                    f"{r['qa_n']} | {_fmt(r['normalized_quality_pct_rank'])} | {r['valid_questions']} |"
+                    for r in t["claude_ranking"])]
     lines += ["", "## 평가 한계", "",
               "- 강의 4개와 해당 문항에 대한 결과입니다. 신뢰구간은 새로운 강의로의 일반화를 입증하기에 부족합니다.",
               "- 팀원 채점, 원본 접근 권한, 답변 문체의 단서가 블라인드에 영향을 줄 수 있습니다.",
               "- Claude 판단과 같은 묶음에 들어간 답변 간 영향이 남을 수 있습니다. 외부 Hovie의 내부 구현과 모델은 통제할 수 없습니다.",
               "- 평가 중 동시 실행과 자원 경합, 공통 전처리 및 순차 시작이 발생합니다. 서비스 전송 후 지연과 별도로 해석합니다.",
+              f"- {data['timing_limitation']}",
               "- 유의성 검정과 순위 상관은 생략했습니다. 대응 효과 크기와 실제 공통 표본 수를 제시합니다.",
               "", "## 참고문헌", "", *(f"- [{title}]({url})" for title, url in REFERENCES), ""]
     return "\n".join(lines)
@@ -191,10 +203,11 @@ def checksum(path):
         return file_hash(stream)
 
 
-def export_bundle(store, revision, output_root: Path, *, language="ko", synthetic=False, filters=Filters()):
+def export_bundle(store, revision, output_root: Path, *, language="ko", filters=Filters()):
     require(language in ("ko", "en"), "그래프 언어를 선택하세요.")
     review = store.review(revision)
-    data = analyze(review, filters, repetitions=REPEATS, synthetic=synthetic)
+    data = analyze(review, filters, repetitions=REPEATS)
+    synthetic = data["synthetic"]
     data["settings"].update({"language": language, "synthetic": synthetic, "png_dpi": 300})
     generated_at = utc_now()
     export_id = uuid4().hex
@@ -236,7 +249,7 @@ def export_bundle(store, revision, output_root: Path, *, language="ko", syntheti
         charts = catalogue(data, language)
         for chart in charts:
             write_chart(chart, stage / "charts", language=language, status=banner(data, language))
-        data["charts"] = [{"path": chart.path, "title": chart.title, "unit": chart.unit, "mode": chart.mode,
+        data["charts"] = [{"path": chart.path, "title": chart.title, "unit": chart.unit, "mode": chart.mode, "basis": chart.basis,
                            "source": f"charts/{chart.path}.csv", "values": chart.rows} for chart in charts]
         (stage / "CLUE_Evaluation_Summary.md").write_text(summary(data), encoding="utf-8")
         atomic_json(stage / "analysis_results.json", data)

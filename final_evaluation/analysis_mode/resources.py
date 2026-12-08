@@ -5,6 +5,7 @@ from datetime import datetime
 
 from session_analyzer.analysis import number
 
+from ..dataset import TYPES
 from ..storage import CONDITIONS
 
 LATENCY = ("first_response", "total_response", "context", "api", "preprocess", "preprocess_snapshot_delay",
@@ -109,7 +110,7 @@ def error_category(code):
     return ERROR_CODES.get(str(code).casefold(), "other")
 
 
-def performance(review, rows, describe, matched):
+def performance(review, rows, describe, matched, *, latest_conditions):
     by_identity = {(r["run_id"], r["question_id"], r["condition"]): r for r in rows}
     latency_rows, token_rows, frames, attempts, events, stability_rows = [], [], [], [], [], []
     for lecture in review.lectures.values():
@@ -192,11 +193,35 @@ def performance(review, rows, describe, matched):
 
     normal_metrics = (*(f"{metric}_s" for metric in LATENCY), "evaluation_submit_to_first_s",
                       "evaluation_submit_to_done_s", "question_wait_s")
-    latency_stats = summaries(latency_rows, ("condition",), normal_metrics)
-    latency_stats += summaries(latency_rows, ("lecture_id", "condition"), normal_metrics)
-    latency_stats += summaries(latency_rows, ("condition", "sample_kind"), normal_metrics)
+    base_latency_rows = [r for r in latency_rows if r["scope"] == "base"]
+    latest_latency_rows = [r for r in latency_rows if r["question_type"] == TYPES[-1]
+                           and r["condition"] in latest_conditions]
+
+    def measurement_basis(row):
+        metric, internal = row["metric"], row["condition"] in CONDITIONS
+        if metric in ("first_response_s", "total_response_s"):
+            return "내부 조건 실제 시작부터 성공 시 첫 텍스트·완료까지" if internal else "Hovie 답변 요청 이후 수동 계측"
+        if metric == "question_wait_s":
+            return None if internal else "Hovie 질문 전 대기"
+        if not internal:
+            return None
+        if metric in ("evaluation_submit_to_first_s", "evaluation_submit_to_done_s"):
+            return "평가 질문 전송부터 첫 텍스트·완료까지"
+        return f"STEP 1 {metric.removesuffix('_s')}_ms (초 환산)"
+
+    def timing_summary(records, dimensions, metrics, scope):
+        return [{**r, "scope": scope, "measurement_basis": measurement_basis(r)}
+                for r in summaries(records, dimensions, metrics)]
+
+    latency_stats = timing_summary(base_latency_rows, ("condition",), normal_metrics, "base")
+    latency_stats += timing_summary(base_latency_rows, ("lecture_id", "condition"), normal_metrics, "base")
+    latency_stats += timing_summary(base_latency_rows, ("condition", "sample_kind"), normal_metrics, "base")
+    latest_metrics = ("first_response_s", "total_response_s", "question_wait_s")
+    latest_latency = timing_summary(latest_latency_rows, ("condition",), latest_metrics, "latest")
+    latest_latency += timing_summary(latest_latency_rows, ("lecture_id", "condition"), latest_metrics, "latest")
     failed_attempts = [r for r in attempts if r["state"] == "failed"]
-    latency_stats += summaries(failed_attempts, ("condition",), ("api_s", "attempt_duration_s"))
+    latency_stats += [{**r, "scope": "base", "measurement_basis": "내부 실패 시도"}
+                      for r in summaries(failed_attempts, ("condition",), ("api_s", "attempt_duration_s"))]
     resource_stats = []
     for dimensions in (("condition",), ("lecture_id", "condition")):
         for ident, subset in groups(token_rows, *dimensions):
@@ -234,7 +259,8 @@ def performance(review, rows, describe, matched):
     frame_stats = summaries(frames, ("condition",), (
         "periodic_capture_count", "retained_frames", "retained_bytes", "cumulative_write_count",
         "cumulative_written_bytes", "reduction_pct", "ai_input_images", "question_extra_capture"))
-    return {"latency_rows": latency_rows, "latency": latency_stats, "token_rows": token_rows,
+    return {"latency_rows": base_latency_rows, "latency": latency_stats,
+            "hovie_latest_latency_rows": latest_latency_rows, "hovie_latest_latency": latest_latency, "token_rows": token_rows,
             "tokens_cost": resource_stats, "token_savings": reduction, "frames_storage": frames,
             "frame_summary": frame_stats, "attempts": attempts, "error_events": events,
             "stability_rows": stability_rows, "stability": stability}

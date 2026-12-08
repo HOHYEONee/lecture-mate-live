@@ -248,11 +248,12 @@ class AnalysisWindow(QWidget):
         results = QTabWidget()
         layout.addWidget(results)
         tabs = {
-            "대시보드": ("dashboard", "objectives", "question_counts", "incomplete_runs"),
+            "대시보드": ("dashboard", "execution_settings", "execution_environment", "objectives",
+                    "question_counts", "incomplete_runs"),
             "인간 신뢰도": ("reliability",),
             "실험 1": ("experiment1", "question_types", "lectures", "problem_generation", "paired_comparison"),
             "실험 2": ("experiment2", "question_types", "lectures", "problem_generation", "paired_comparison"),
-            "최신 맥락": ("hovie_additional", "hovie_deltas", "hovie_missing"),
+            "최신 맥락": ("hovie_additional", "hovie_deltas", "hovie_missing", "hovie_latest_latency"),
             "효율성과 안정성": ("latency", "tokens_cost", "token_savings", "frames_storage", "frame_summary",
                            "stability", "attempts", "error_events"),
             "Claude 교차 검증": ("claude_ranking", "claude_validation", "claude_coverage", "claude_disagreements"),
@@ -335,8 +336,8 @@ class AnalysisWindow(QWidget):
                                for s in self.review.sources])
         self.imports.set_rows(self.import_log)
         self.freeze_human_button.setEnabled(not self.review.version["human_at"])
-        self.freeze_final_button.setEnabled(bool(self.review.version["human_at"] and not self.review.version["final_at"]))
-        self.filter_group.setEnabled(bool(self.review.version["human_at"]))
+        self.freeze_final_button.setEnabled(self.review.human_confirmed and not self.review.version["final_at"])
+        self.filter_group.setEnabled(self.review.human_confirmed)
         lecture = self.filters["lecture"]
         old = lecture.currentData()
         lecture.blockSignals(True)
@@ -355,9 +356,10 @@ class AnalysisWindow(QWidget):
         self.case_pick.blockSignals(True)
         self.case_pick.clear()
         for key, case in self.cases.items():
-            if self.pending_only.isChecked() and (case["decision"] or not case["differences"]):
+            if self.pending_only.isChecked() and (case["decision"] or not (case["differences"] or case["requires_reconsensus"])):
                 continue
-            self.case_pick.addItem(f"{case['lecture_id']} / {case['question']['question_id']} / {key.split('/')[1][:12]}", key)
+            label = f"{case['lecture_id']} / {case['question']['question_id']} / {key.split('/')[1][:12]}"
+            self.case_pick.addItem(label + (" · 재합의" if case["requires_reconsensus"] else ""), key)
         self.case_pick.setCurrentIndex(max(0, self.case_pick.findData(old)))
         self.case_pick.blockSignals(False)
         self.show_case()
@@ -383,6 +385,8 @@ class AnalysisWindow(QWidget):
                 *(f"{TEAM[e]} 최초 점수 {s}\n{n}"
                   for e, s, n in zip(case["evaluators"], case["scores"], case["notes"])),
                 f"점수 차이\n{case['differences']}",
+                *(("채점 출처가 변경되었거나 이전 합의의 출처를 검증할 수 없습니다. 두 평가자의 확인을 다시 기록하세요.",)
+                  if case["requires_reconsensus"] else ()),
             )))
             for name in q["evidence"]["images"]:
                 image = QPixmap()
@@ -427,7 +431,7 @@ class AnalysisWindow(QWidget):
         if not hasattr(self, "review"):
             return
         self.filter_values = (Filters(**{key: combo.currentData() or "" for key, combo in self.filters.items()})
-                              if self.review.version["human_at"] else Filters())
+                              if self.review.human_confirmed else Filters())
         self.data = analyze(self.review, self.filter_values)
         tables = self.data["tables"]
         full = next((r for r in tables.get("quality", []) if r["condition"] == "full"), {})

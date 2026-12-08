@@ -11,14 +11,15 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from final_evaluation.analysis_mode.charts import catalogue
+from final_evaluation.analysis_mode.charts import catalogue, sample_caption
+from final_evaluation.analysis_mode.execution_settings import audit_execution
 from final_evaluation.analysis_mode.inputs import PROMPTS
 from final_evaluation.analysis_mode.metrics import (
     Filters, agreement, analyze, bootstrap, distribution, matched, quality,
 )
 from final_evaluation.analysis_mode.reports import checksum, export_bundle
 from final_evaluation.analysis_mode.resources import frame_record, latency, tokens
-from final_evaluation.analysis_mode.store import AnalysisStore
+from final_evaluation.analysis_mode.store import AnalysisStore, Lecture
 from final_evaluation.analysis_mode.xlsx import MAIN, TRUNCATED, write_xlsx
 from final_evaluation.dataset import Dataset, QIDS, TYPES, Question, atomic_json, dumps
 from final_evaluation.scoring.claude import ClaudeScoring
@@ -35,6 +36,26 @@ AUTHOR, TRANSLATOR, REVIEWER, LEADER = TEAM
 TARGETS = {"full": 2, "recent_window": 1, "a": 0, "b": 1, "c": 1, "base_5s": 2, "additional_30s": 2}
 
 
+def run_settings(index=0, *, mock=False):
+    return {
+        "llm": {"provider": "FakeLLM" if mock else "OpenAIClient", "model": "fake-llm" if mock else "example-model",
+                "reasoning_effort": None, "image_detail": "auto", "max_output_tokens": None, "timeout_s": 30},
+        "mock": mock, "code_revision": "a" * 40, "source_sha256": "b" * 64,
+        "capture_fps": 1, "capture_resolution": [1280, 720], "preprocess_s": 5, "launch_interval_s": 1,
+        "automatic_retries": 2, "max_frames": 12, "transcript_window_ms": 600_000,
+        "capture": {"ssim_group_threshold": .8, "ssim_representative_threshold": .9, "ssim_max_side": 960,
+                    "interval_s": 1, "jpeg_quality": 85, "backend": "FixedRegionCapture",
+                    "classifier": {"device": f"gpu:{index}", "model": "PP-DocLayout_plus-L"}},
+        "rag_configured": True, "rag": {"embedding_model": "embedding", "reranker_model": "reranker",
+                                       "chunking_mode": "windowed"},
+        "audio": {"enabled": True, "backend": "WasapiLoopbackSource", "transcriber": "FasterWhisperTranscriber",
+                  "device": "cpu" if index else "cuda", "compute_type": "int8" if index else "float16",
+                  "model": "C:/CLUE/models/large-v3-turbo" if not index else "D:/Group/CLUE/models/large-v3-turbo",
+                  "language": "ko", "period_s": 5, "overlap_s": 1},
+        "cpu": f"CPU {index}", "hardware": {"nvidia": [{"name": f"GPU {index}"}]},
+    }
+
+
 def synthetic_run(folder, index, *, gaps=False):
     folder.mkdir(parents=True)
     dataset = replace(
@@ -45,7 +66,7 @@ def synthetic_run(folder, index, *, gaps=False):
         ) for offset, qid in enumerate(QIDS)),
     ).finalize()
     store = RunStore(folder)
-    store.create(dataset, {"provider": "Synthetic", "model": "test-data", "launch_interval_s": 1})
+    store.create(dataset, run_settings(index, mock=True))
     for i, question in enumerate(dataset.questions):
         qid = question.question_id
         meta = {"run_id": folder.name, "lecture_id": dataset.lecture_id, "dataset_version": dataset.version,
@@ -86,6 +107,22 @@ def synthetic_run(folder, index, *, gaps=False):
             store.save_hovie(qid, "additional_30s", "합성 별도 답변", 2, 3, 30, "합성 추가", False)
     store.finish("completed")
     return read_run(folder)
+
+
+def repack_settings(path, target, settings):
+    """Keep the answers and the blind identity intact while changing STEP 1 settings."""
+    with ZipFile(path) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    run = json.loads(files["evaluation.json"])
+    manifest = json.loads(files["package.json"])
+    run["settings"] = settings
+    manifest["evaluation_hash"] = digest(run)
+    value = (f"{ORIGINAL}/{manifest['owner_id']}/{manifest['evaluation_hash']}/{digest(None)}/"
+             f"{digest(manifest['scoring_package'])}/{digest(manifest['answer_map'])}")
+    manifest["package_id"] = uuid5(NAMESPACE_URL, value).hex
+    with ZipFile(target, "w") as archive:
+        for name, content in {**files, "package.json": dumps(manifest), "evaluation.json": dumps(run)}.items():
+            archive.writestr(name, content)
 
 
 def supply(root, *, gaps=False):
@@ -159,6 +196,39 @@ def supply(root, *, gaps=False):
 
 
 class Calculations(unittest.TestCase):
+    def test_execution_settings_compare_protocol_but_allow_hardware(self):
+        first, second = run_settings(), run_settings(1)
+        lectures = {k: Lecture({"run": {"settings": values}}, k) for k, values in (("L01", first), ("L02", second))}
+        checked = audit_execution(lectures)
+        self.assertEqual(checked.issues, [])
+        self.assertEqual([row["audio.device"] for row in checked.environments], ["cuda", "cpu"])
+        unavailable = [row for row in checked.settings if row["setting"] == "rag.rrf_k"]
+        self.assertEqual([(row["value"], row["comparison"]) for row in unavailable], [(None, "N/A")] * 2)
+        second["llm"].update(model="different-model", max_output_tokens=256)
+        second["capture"]["ssim_group_threshold"] = .75
+        second["rag"]["embedding_model"] = "other-embedding"
+        second["audio"]["model"] = "other-whisper"
+        second.update(code_revision="c" * 40, source_sha256="d" * 64, max_frames=8, launch_interval_s=2,
+                      preprocess_s=4, automatic_retries=1)
+        actual = audit_execution(lectures)
+        self.assertEqual(actual.ineligible_lectures, {"L01", "L02"})
+        mismatch = {row["setting"] for row in actual.settings if row["comparison"] == "불일치"}
+        self.assertEqual(mismatch, {
+            "llm.model", "llm.max_output_tokens", "capture.ssim_group_threshold", "rag.embedding_model",
+            "audio.model", "code_revision", "source_sha256", "max_frames", "launch_interval_s", "preprocess_s",
+            "automatic_retries",
+        })
+        self.assertTrue(all("L01=" in issue and "L02=" in issue for issue in actual.issues))
+
+    def test_api_provenance_requires_saved_real_flag_and_rejects_contradictory_fake_provider(self):
+        for settings in (run_settings(mock=True), {**run_settings(mock=True), "mock": False},
+                         {**run_settings(), "llm": {"provider": "OpenAIClient", "model": "fake-llm"}},
+                         {k: v for k, v in run_settings().items() if k != "mock"}):
+            with self.subTest(settings=settings):
+                lectures = {"L01": Lecture({"run": {"settings": settings}}, "L01")}
+                self.assertEqual(audit_execution(lectures).ineligible_lectures, {"L01"})
+                self.assertEqual(audit_execution(lectures, synthetic=True).issues, [])
+
     def test_agreement_expected_confusion_and_degeneracy(self):
         result = agreement([(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)])
         self.assertEqual(result["cross_table"], [[1, 1, 0], [0, 1, 0], [0, 1, 1]])
@@ -220,6 +290,92 @@ class EndToEnd(unittest.TestCase):
             store.decide(1, case["key"], case["scores"][0], "합성 합의", LEADER, case["evaluators"])
         return cases
 
+    def verify_reconsensus(self, root, inputs, store, cases):
+        revision = store.correction(1, "채점 파일 정정 검증")
+        case = next(r for r in cases if r["question"]["question_id"] == "Q01")
+        original_path = inputs / "human0-0.json"
+        original = json.loads(original_path.read_text(encoding="utf-8"))
+        duplicate = root / "identical.json"
+        duplicate.write_text(dumps(original), encoding="utf-8")
+        self.assertNotEqual(checksum(original_path), checksum(duplicate))
+        self.assertTrue(store.import_files([duplicate])[0]["accepted"])
+        store.select(revision, checksum(duplicate), "내용 동일, JSON 서식만 변경")
+        self.assertEqual(store.review(revision).progress()["totals"]["pending_consensus"], 0)
+        changed = root / "changed.json"
+        aid = case["key"].split("/")[1]
+        row = next(r for r in original["scores"] if r["answer_id"] == aid)
+        row.update(score=case["scores"][1]["score"], total_score=case["scores"][1]["score"])
+        atomic_json(changed, original)
+        self.assertTrue(store.import_files([changed])[0]["accepted"])
+        store.select(revision, checksum(changed), "같은 scoring_id에서 최초 점수 변경")
+        review = store.review(revision)
+        self.assertEqual(review.progress()["totals"]["stale_consensus"], 2)
+        stale = {r["key"]: r for r in review.blind_cases() if r["requires_reconsensus"]}
+        both = stale[case["key"]]
+        self.assertEqual(both["scores"][0], both["scores"][1])
+        self.assertIsNone(both["decision"])
+        self.assertIsNone(review.score(case["key"], *both["scores"], both["decision"]))
+        with self.assertRaisesRegex(ValueError, "미합의"):
+            store.freeze_humans(revision)
+        for item in stale.values():
+            store.decide(revision, item["key"], item["scores"][0], "새 입력 기준 합의", LEADER, item["evaluators"])
+        self.assertEqual(store.review(revision).progress()["totals"]["pending_consensus"], 0)
+        history = [r for r in store.decision_history(revision) if r["answer_key"] == case["key"]]
+        self.assertEqual([r["revision"] for r in history], [1, revision, revision])
+        self.assertIsNotNone(history[1]["superseded_at"])
+        self.assertNotEqual(history[0]["scores"], history[-1]["scores"])
+        self.assertEqual(history[0]["grading_inputs"][0]["scoring_id"], history[-1]["grading_inputs"][0]["scoring_id"])
+        self.assertNotEqual(history[0]["grading_inputs"][0]["content_hash"], history[-1]["grading_inputs"][0]["content_hash"])
+        self.assertEqual(history[-1]["grading_inputs"][0]["package_hash"], original["package_hash"])
+        self.assertTrue(store.review(1).human_confirmed)
+
+    def verify_chart_samples_and_scope(self, data):
+        tables = data["tables"]
+        charts = {chart.path: chart for chart in catalogue(data)}
+        self.assertEqual({row["n"] for row in charts["claude/exact"].rows}, {50})
+        self.assertEqual({row["n"] for row in charts["claude/quality"].rows}, {60})
+        self.assertEqual(sample_caption(charts["claude/exact"], False), "n=50")
+        self.assertEqual({row["n"] for row in charts["experiment1/generation"].rows}, {10})
+        self.assertEqual({row["n"] for row in charts["experiment1/paired"].rows}, {60})
+        self.assertEqual({row["n"] for row in charts["realtime/latest-accuracy"].rows}, {10})
+        base = charts["efficiency/first-response-median"]
+        self.assertEqual({r["n"] for r in base.rows}, {60})
+        self.assertTrue(all(r["scope"] == "base" and r["condition"] != "hovie_30s" for r in tables["latency"]))
+        self.assertTrue(all("hovie_30s" not in r["series"] for chart in charts.values()
+                            if chart.path.startswith(("efficiency/", "experiment1/", "experiment2/")) for r in chart.rows))
+        latest = charts["realtime/latest-first-response"]
+        self.assertEqual({(r["series"], r["n"]) for r in latest.rows},
+                         {("full", 10), ("hovie_5s", 10), ("hovie_30s", 10)})
+        self.assertIn("질문 후", latest.basis)
+        self.assertEqual({r["series"] for r in charts["realtime/latest-question-wait"].rows}, {"hovie_5s", "hovie_30s"})
+
+    def verify_official_configuration_gate(self, root, inputs):
+        store = AnalysisStore(root / "official.db")
+        originals = [root / f"real-settings-{i}.zip" for i in range(4)]
+        for i, path in enumerate(originals):
+            repack_settings(inputs / f"leader{i}.zip", path, run_settings(i))
+        self.assertTrue(all(row["accepted"] for row in store.import_files([*originals, *inputs.glob("*.json")])))
+        self.resolve(store)
+        for change, pattern in (
+                ({"llm": {**run_settings()["llm"], "model": "other-model"}}, r"llm\.model"),
+                ({"launch_interval_s": 2, "preprocess_s": 4}, r"preprocess_s"),
+                ({"mock": True}, "모의 API 사용")):
+            with self.subTest(change=change):
+                target = root / f"noncomparable-{uuid4().hex}.zip"
+                repack_settings(inputs / "leader0.zip", target, {**run_settings(), **change})
+                self.assertTrue(store.import_files([target])[0]["accepted"])
+                store.select(1, checksum(target), "동일 강의 실행 설정 불일치 검증")
+                review = store.review(1)
+                self.assertEqual(review.progress()["totals"]["pending_consensus"], 0)
+                self.assertTrue(any("SYNTH-01" in issue for issue in review.execution.issues))
+                with self.assertRaisesRegex(ValueError, pattern):
+                    store.freeze_humans(1)
+        store.select(1, checksum(originals[0]), "일관된 평가 설정 적용")
+        store.freeze_humans(1)
+        store.freeze_final(1)
+        self.assertTrue(analyze(store.review(1))["analysis_final"])
+        self.assertEqual(store.review(1).progress()["totals"]["official_lectures"], 4)
+
     def test_full_synthetic_run_consensus_export_and_reopen(self):
         from PySide6.QtWidgets import QApplication
 
@@ -227,7 +383,7 @@ class EndToEnd(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths, _ = supply(root)
-            store = AnalysisStore(root / "analysis.db")
+            store = AnalysisStore(root / "analysis.db", synthetic=True)
             sources = store.import_files(paths.iterdir())
             self.assertEqual(len(sources), 16)
             self.assertTrue(all(r["accepted"] for r in sources), sources)
@@ -236,7 +392,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(review.human_issues, [])
             totals = review.progress()["totals"]
             for key, value in {
-                "official_lectures": 4, "questions": 60, "internal_answers": 300, "hovie_base": 60,
+                "official_lectures": 0, "validated_lectures": 4, "questions": 60, "internal_answers": 300, "hovie_base": 60,
                 "human_base": 720, "claude_valid": 360, "hovie_additional": 10, "pending_consensus": 2,
             }.items():
                 self.assertEqual(totals[key], value, key)
@@ -247,10 +403,17 @@ class EndToEnd(unittest.TestCase):
                 store.freeze_humans(1)
             cases = self.resolve(store)
             self.assertEqual(store.evidence(cases[0]["source"], cases[0]["question"]["evidence"]["images"][0]), PIXEL)
-            reopened = AnalysisStore(root / "analysis.db")
+            official = AnalysisStore(root / "analysis.db")
+            with self.assertRaisesRegex(ValueError, "모의 API 사용"):
+                official.freeze_humans(1)
+            reopened = AnalysisStore(root / "analysis.db", synthetic=True)
             self.assertEqual(reopened.review(1).progress()["totals"]["pending_consensus"], 0)
             reopened.freeze_humans(1)
+            with self.assertRaisesRegex(ValueError, "인간 평가가 확정"):
+                official.freeze_final(1)
             reopened.freeze_final(1)
+            self.assertFalse(analyze(official.review(1))["analysis_final"])
+            self.assertNotIn("experiment2", analyze(official.review(1))["tables"])
             with self.assertRaisesRegex(ValueError, "정정"):
                 reopened.decide(1, cases[0]["key"], cases[0]["scores"][1], "불허", LEADER, cases[0]["evaluators"])
             data = analyze(reopened.review(1), repetitions=80)
@@ -265,16 +428,10 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(next(r for r in data["tables"]["token_savings"] if r["metric"] == "input_tokens")["savings_pct"], 50)
             self.assertEqual(data["tables"]["statistics"], analyze(reopened.review(1), repetitions=80)["tables"]["statistics"])
             self.assertEqual(len(analyze(reopened.review(1), Filters(scope="additional"))["tables"]["raw_results"]), 10)
-            new = reopened.correction(1, "합성 정정 사유")
-            case = cases[0]
-            reopened.decide(new, case["key"], case["scores"][1], "정정 근거", LEADER, case["evaluators"])
-            self.assertNotEqual(reopened.review(new).decisions[case["key"]], reopened.review(1).decisions[case["key"]])
-            self.assertEqual(reopened.review(new).version["parent"], 1)
-            history = [r for r in reopened.decision_history(new) if r["answer_key"] == case["key"]]
-            self.assertEqual([r["revision"] for r in history], [1, new])
-            self.assertNotEqual(history[0]["scores"], history[1]["scores"])
+            self.verify_chart_samples_and_scope(data)
+            self.verify_reconsensus(root, paths, reopened, cases)
             out = Path(os.environ["CLUE_ANALYSIS_SAMPLE_DIR"]) if os.environ.get("CLUE_ANALYSIS_SAMPLE_DIR") else root
-            bundle = export_bundle(reopened, 1, out, synthetic=True)
+            bundle = export_bundle(reopened, 1, out)
             results = json.loads((bundle / "analysis_results.json").read_text(encoding="utf-8"))
             manifest = json.loads((bundle / "analysis_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(results["settings"]["bootstrap_repetitions"], 10_000)
@@ -287,11 +444,17 @@ class EndToEnd(unittest.TestCase):
             for chart in results["charts"]:
                 target = bundle / "charts" / chart["path"]
                 self.assertEqual(target.with_suffix(".png").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-                self.assertTrue(ET.parse(target.with_suffix(".svg")).getroot().tag.endswith("svg"))
+                svg = ET.parse(target.with_suffix(".svg")).getroot()
+                self.assertTrue(svg.tag.endswith("svg"))
+                self.assertTrue(any("n" in (node.text or "") for node in svg if node.tag.endswith("desc")))
                 with target.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as f:
                     source = list(csv.DictReader(f))
                 self.assertEqual([float(r["value"]) if r["value"] else None for r in source],
                                  [r["value"] for r in chart["values"]])
+                self.assertEqual([int(r["n"]) for r in source], [r["n"] for r in chart["values"]])
+            common = (bundle / "CLUE_Evaluation_Summary.md").read_text(encoding="utf-8")
+            self.assertIn("생성 n | 통합 품질 (%) | 전체 n", common)
+            self.assertIn("일반 공통 n | 통합 품질 순위 | 전체 공통 n", common)
             self.assertEqual((bundle / "csv" / "raw_results.csv").read_bytes()[:3], b"\xef\xbb\xbf")
             with ZipFile(bundle / "CLUE_Final_Evaluation.xlsx") as book:
                 self.assertIsNone(book.testzip())
@@ -303,13 +466,14 @@ class EndToEnd(unittest.TestCase):
                 self.assertFalse(list(sheet.iter(f"{{{MAIN}}}f")))
             self.assertEqual(reopened.exports()[0]["manifest_hash"], checksum(bundle / "analysis_manifest.json"))
             self.assertTrue(all("합성" not in c.title for c in catalogue(data, "en")))
+            self.verify_official_configuration_gate(root, paths)
         self.assertIsNotNone(app)
 
     def test_faults_conflicts_incomplete_runs_and_claude_coverage(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             files, _ = supply(root, gaps=True)
-            store = AnalysisStore(root / "analysis.db")
+            store = AnalysisStore(root / "analysis.db", synthetic=True)
             self.assertTrue(all(r["accepted"] for r in store.import_files(files.iterdir())))
             review = store.review(1)
             self.assertTrue(any("프롬프트" in issue for issue in review.issues))
@@ -344,6 +508,13 @@ class EndToEnd(unittest.TestCase):
             retry = next(r for r in t["stability_rows"] if r["retried_answers"] == 1)
             self.assertEqual((retry["recovered_after_retry"], retry["terminal_failure"]), (1, 0))
             self.assertTrue(any(r["condition"] == "recent_window" and r["first_response_s"] is None for r in t["latency_rows"]))
+            charts = {chart.path: chart for chart in catalogue(data)}
+            self.assertEqual({r["n"] for r in charts["claude/exact"].rows}, {49})
+            self.assertEqual({r["n"] for r in charts["claude/quality"].rows}, {59})
+            self.assertEqual(next(r["n"] for r in charts["efficiency/first-response-median"].rows
+                                  if r["series"] == "recent_window"), 56)
+            self.assertEqual(next(r["n"] for r in charts["realtime/latest-first-response"].rows
+                                  if r["series"] == "hovie_30s"), 9)
             store.freeze_final(1)
             self.assertFalse(store.review(1).progress()["claude_complete"])
             bad_json, bad_zip = root / "bad.json", root / "bad.zip"
