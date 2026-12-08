@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from time import sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -399,29 +400,52 @@ class RunTests(unittest.TestCase):
 
 
 class WindowTests(unittest.TestCase):
+    def wait_for(self, app, predicate, description):
+        from PySide6.QtTest import QTest
+
+        for _ in range(800):
+            app.processEvents()
+            if predicate():
+                return
+            QTest.qWait(10)
+        self.fail(description)
+
     def test_offscreen_draft_editing_and_physical_geometry(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QPoint, QRect, QTimer
         from PySide6.QtWidgets import QApplication
         from desktop_app.region_selector import RegionSelector
-        from final_evaluation.capture_region import border_rects, region_on_monitor
+        from final_evaluation.capture_region import (
+            HEIGHT, WIDTH, FixedRegionCapture, border_rects, fixed_region, handle_rect, monitor_at,
+        )
         from final_evaluation.window import EvaluationWindow
 
         native = (-2560, 0, 0, 1440)
         logical = QRect(-1707, 0, 1707, 960)
         point = RegionSelector._logical_to_physical(QPoint(-854, 480), logical, native, 1.5)
         self.assertLessEqual(abs(point.x() + 1280), 1)
-        region = region_on_monitor(point.x(), point.y(), (native, (0, 0, 1920, 1080)))
+        region = fixed_region(point.x(), point.y(), monitor_at(point.x(), point.y(), (native, (0, 0, 1920, 1080))))
         captured = QRect(region.left, region.top, region.width, region.height)
-        self.assertEqual((captured.width(), captured.height()), (1280, 720))
+        self.assertEqual((captured.width(), captured.height()), (1120, 630))
+        self.assertEqual(WIDTH * 9, HEIGHT * 16)
         self.assertLess(region.left, 0)
         self.assertTrue(all(not captured.intersects(QRect(*rect)) for rect in border_rects(region)))
+        self.assertFalse(captured.intersects(QRect(*handle_rect(region, native))))
+        backend = FixedRegionCapture()
+        outline = SimpleNamespace(native_windows=[])
+        with self.assertRaisesRegex(ValueError, "1120×630"):
+            backend.lock(CaptureRegion(0, 0, 1280, 720), outline)
+        backend.lock(region, outline)
+        with self.assertRaisesRegex(RuntimeError, "변경할 수 없습니다"):
+            backend.grab(replace(region, left=region.left + 1))
         app = QApplication.instance() or QApplication([])
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, patch.object(EvaluationWindow, "_prepare_models"):
             root = Path(tmp)
             window = EvaluationWindow(Path.cwd(), root, 1)
+            window.resize(500, 700)
             window.show()
             app.processEvents()
+            self.assertLessEqual(window.width(), 500)
             editor = window.editor
             editor.lecture[0].setText("L-001")
             self.assertFalse(editor.follow_up.isEnabled())
@@ -457,6 +481,175 @@ class WindowTests(unittest.TestCase):
             self.assertFalse(editor.kind.isEnabled())
             self.assertTrue((root / "datasets" / f"{draft_id}.json").is_file())
             restored.close()
+
+    def test_preload_retry_capture_restart_and_session_clock(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from final_evaluation.capture_region import HEIGHT, WIDTH
+        from final_evaluation.window import EvaluationWindow
+
+        app = QApplication.instance() or QApplication([])
+        entered, release = Event(), Event()
+        threads = []
+
+        def prepare_embedding():
+            threads.append(get_ident())
+            if len(threads) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test did not release model loading")
+                raise OSError("embedding cache unreadable")
+
+        def wait_for(predicate, description):
+            self.wait_for(app, predicate, description)
+
+        embedder = FakeEmbedder()
+        embedder.prepare = Mock(side_effect=prepare_embedding)
+        classifier = SimpleNamespace(prepare=Mock(), warm_up=Mock(), runtime_settings={},
+                                     classify=lambda _image: FrameType.VISUAL)
+        reranker = SimpleNamespace(prepare=Mock(), model_name="mock-reranker", score=Mock(return_value=[]))
+        settings = {"capture_resolution": [WIDTH, HEIGHT], "capture_fps": 1, "launch_interval_s": .01}
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"CLUE_FAKE_LLM": "1", "CLUE_FRAME_CLASSIFIER": "cpu",
+                                   "CLUE_ENABLE_AUDIO": "0", "CLUE_USE_KO_RERANKER": "1"}),
+            patch("desktop_app.controller.find_spec", return_value=object()),
+            patch("rag.embeddings.SentenceTransformerEmbedder", return_value=embedder),
+            patch("rag.reranker.KoReranker", return_value=reranker),
+            patch("frame_processing.experiments.heuristic.LayoutHeuristicClassifier", return_value=classifier),
+            patch("final_evaluation.window.evaluation_environment", return_value=settings),
+            patch("final_evaluation.capture_region.MSSCapture.grab", return_value=np.zeros((HEIGHT, WIDTH, 3), np.uint8)),
+            patch("final_evaluation.window.monitor_bounds", return_value=((0, 0, 2400, 1200),)),
+            patch("final_evaluation.window.cursor_position", return_value=(1700, 540)) as cursor,
+        ):
+            window = EvaluationWindow(Path.cwd(), Path(tmp), .01)
+            try:
+                window.show()
+                wait_for(lambda: entered.is_set() and "프레임 분류 준비 완료" in window.model_detail.text(),
+                         "Evaluation Mode did not report the model preload")
+                self.assertNotEqual(threads[0], get_ident())
+                self.assertTrue(window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+                self.assertIn("모델 준비 중", window.collection_status.text())
+                self.assertIn("프레임 분류 준비 완료", window.model_detail.text())
+                self.assertEqual(window.collection_time.text()[-8:], "00:00:00")
+                self.assertIsNone(window.controller.session)
+                window.editor._replace(dataset())
+                window.tabs.setCurrentIndex(1)
+                window.place.click()
+                self.assertTrue(window.region_overlap)
+                self.assertTrue(window.overlap_warning.isVisible())
+                original = window.region
+                window.outline.handle.pressed.emit()
+                cursor.return_value = (2070, 565)
+                window.outline.handle.dragged.emit()
+                self.assertEqual(window.region, CaptureRegion(original.left + 370, original.top + 25, WIDTH, HEIGHT))
+                self.assertFalse(window.region_overlap)
+                self.assertFalse(window.start.isEnabled())
+                window.confirm_region.click()
+                self.assertFalse(window.outline.handle.isVisible())
+                release.set()
+                wait_for(lambda: window.model_status == "failed", "model failure was not surfaced")
+                self.assertIn("embedding cache unreadable", window.model_detail.text())
+                self.assertFalse(window.start.isEnabled())
+                window.retry_models.click()
+                wait_for(window.start.isEnabled, "successful retry did not enable capture")
+                self.assertIn("RAG 임베딩 준비 완료", window.model_detail.text())
+                self.assertIn("RAG 재정렬 준비 완료", window.model_detail.text())
+                window.start.click()
+                wait_for(lambda: window.run is not None, "the prepared controller did not start")
+                first = window.run
+                self.assertIs(window.session_clock, first.resources.clock)
+                self.assertIs(first.journal, window.journal)
+                self.assertFalse(window.place.isEnabled())
+                self.assertFalse(window.outline.handle.isVisible())
+                self.assertEqual(window.capture.region, window.region)
+                wait_for(lambda: window.collection_time.text().endswith("00:00:01"), "capture time did not advance")
+                window.send.click()
+                self.assertIn("답변 평가 중", window.collection_status.text())
+                frozen = first.batch.session_ns
+                self.assertEqual(first.resources.clock.now_ns(), frozen)
+                wait_for(lambda: first.phase == "follow_up", "no follow-up prompt")
+                window._countdown()
+                self.assertIn("연속 질문 대기 중", window.collection_status.text())
+                self.assertEqual(window.collection_time.text()[-8:], "00:00:01")
+                self.assertEqual(first.resources.clock.now_ns(), frozen)
+                self.assertFalse(window.place.isEnabled())
+                window.send.click()
+                wait_for(lambda: first.phase == "collecting", "capture did not resume after follow-up")
+                wait_for(lambda: window.collection_time.text().endswith("00:00:02"), "session clock was not resumed")
+                window.stop.click()
+                wait_for(lambda: window.run is None, "capture did not stop")
+                self.assertIn("수집 종료", window.collection_status.text())
+                final_time = first.resources.clock.now_ns()
+                self.assertGreater(final_time, frozen)
+                self.assertEqual(window.collection_time.text()[-8:], "00:00:02")
+                recorded = read_run(first.resources.session_dir)
+                self.assertEqual([row["metadata"]["session_time_ns"] for row in recorded["questions"]], [frozen] * 2)
+                self.assertEqual(recorded["settings"]["capture_resolution"], [WIDTH, HEIGHT])
+                self.assertEqual(recorded["settings"]["capture"]["interval_s"], 1.0)
+                controller = window.controller
+                self.assertEqual(first.resources.clock.now_ns(), final_time)
+                cursor.return_value = (1700, 540)
+                window.place.click()
+                window.outline.handle.pressed.emit()
+                cursor.return_value = (2070, 565)
+                window.outline.handle.dragged.emit()
+                window.start.click()
+                wait_for(lambda: window.run is not None, "second session did not start")
+                self.assertIs(window.controller, controller)
+                self.assertIsNot(window.journal, first.journal)
+                self.assertNotEqual(window.run.resources.session_id, first.resources.session_id)
+                self.assertEqual(window.collection_time.text()[-8:], "00:00:00")
+                classifier.prepare.assert_called_once_with()
+                classifier.warm_up.assert_called_once_with(WIDTH, HEIGHT)
+                self.assertEqual(embedder.prepare.call_count, 2)  # one failure, one successful load
+                reranker.prepare.assert_called_once_with()
+            finally:
+                release.set()
+                window.close()
+                wait_for(lambda: not window.isVisible(), "window could not close")
+
+    def test_close_during_model_preparation_does_not_block_the_window(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from final_evaluation.window import EvaluationWindow
+
+        app = QApplication.instance() or QApplication([])
+        entered, release = Event(), Event()
+
+        def prepare_frame():
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("window close blocked while the model was preparing")
+
+        classifier = SimpleNamespace(prepare=prepare_frame)
+        embedder = FakeEmbedder()
+        embedder.prepare = Mock()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"CLUE_FAKE_LLM": "1", "CLUE_FRAME_CLASSIFIER": "cpu",
+                                   "CLUE_ENABLE_AUDIO": "0", "CLUE_USE_KO_RERANKER": "0"}),
+            patch("desktop_app.controller.find_spec", return_value=object()),
+            patch("rag.embeddings.SentenceTransformerEmbedder", return_value=embedder),
+            patch("frame_processing.experiments.heuristic.LayoutHeuristicClassifier", return_value=classifier),
+            patch("final_evaluation.window.evaluation_environment", return_value={}),
+        ):
+            window = EvaluationWindow(Path.cwd(), Path(tmp), 1)
+            try:
+                window.show()
+                self.wait_for(app, entered.is_set, "frame model did not begin preparing")
+                window.close()
+                self.assertTrue(window.isMinimized())
+                self.assertTrue(window.close_pending)
+                self.assertEqual(window.model_status, "preparing")
+                self.assertIsNone(window.controller.session)
+                release.set()
+                self.wait_for(app, lambda: not window.isVisible(), "window did not close after cleanup")
+                embedder.prepare.assert_not_called()
+            finally:
+                release.set()
+                window.close()
 
 
 if __name__ == "__main__":

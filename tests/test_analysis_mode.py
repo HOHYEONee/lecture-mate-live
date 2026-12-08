@@ -41,7 +41,7 @@ def run_settings(index=0, *, mock=False):
         "llm": {"provider": "FakeLLM" if mock else "OpenAIClient", "model": "fake-llm" if mock else "example-model",
                 "reasoning_effort": None, "image_detail": "auto", "max_output_tokens": None, "timeout_s": 30},
         "mock": mock, "code_revision": "a" * 40, "source_sha256": "b" * 64,
-        "capture_fps": 1, "capture_resolution": [1280, 720], "preprocess_s": 5, "launch_interval_s": 1,
+        "capture_fps": 1, "capture_resolution": [1120, 630], "preprocess_s": 5, "launch_interval_s": 1,
         "automatic_retries": 2, "max_frames": 12, "transcript_window_ms": 600_000,
         "capture": {"ssim_group_threshold": .8, "ssim_representative_threshold": .9, "ssim_max_side": 960,
                     "interval_s": 1, "jpeg_quality": 85, "backend": "FixedRegionCapture",
@@ -228,6 +228,19 @@ class Calculations(unittest.TestCase):
                 lectures = {"L01": Lecture({"run": {"settings": settings}}, "L01")}
                 self.assertEqual(audit_execution(lectures).ineligible_lectures, {"L01"})
                 self.assertEqual(audit_execution(lectures, synthetic=True).issues, [])
+
+    def test_official_evaluation_rejects_mixing_old_and_new_capture_resolutions(self):
+        old = {**run_settings(), "capture_resolution": [1280, 720],
+               "capture_region": {"left": 0, "top": 100, "width": 1280, "height": 720}}
+        current = {**run_settings(), "capture_region": {"left": 300, "top": 0, "width": 1120, "height": 630}}
+        lectures = {key: Lecture({"run": {"settings": settings}}, key)
+                    for key, settings in (("L01", old), ("L02", current))}
+        result = audit_execution(lectures)
+        self.assertEqual(result.ineligible_lectures, {"L01", "L02"})
+        self.assertEqual({row["setting"] for row in result.settings if row["comparison"] == "불일치"},
+                         {"capture_resolution", "capture_region.width", "capture_region.height"})
+        self.assertTrue(any("L01=[1280,720]" in issue and "L02=[1120,630]" in issue for issue in result.issues))
+        self.assertEqual(old["capture_resolution"], [1280, 720])
 
     def test_agreement_expected_confusion_and_degeneracy(self):
         result = agreement([(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)])

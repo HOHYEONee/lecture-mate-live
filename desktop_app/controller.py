@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from importlib.util import find_spec
 from itertools import chain
 import logging
@@ -55,6 +55,7 @@ class _ModeModules:
     context: ContextQAAPI
     rag_models: tuple[tuple[str, Callable[[], None]], ...] = ()
     prepared: bool = False
+    prepared_stages: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,13 +71,13 @@ class DesktopController(QObject):
     state_changed = Signal(object)
     busy_changed = Signal(bool)
     model_status_changed = Signal(str)
+    model_stage_changed = Signal(str, str)
     error_raised = Signal(str)
     module_error = Signal(object)
     runtime_notice = Signal(str)
     frame_capture_status_changed = Signal(str)
     operation_completed = Signal(str)
     evaluation_mode_changed = Signal(str)
-    model_status_changed = Signal(str)
     answer_event_received = Signal(object)
     _module_answer_received = Signal(object)
     _module_error_received = Signal(object)
@@ -90,17 +91,23 @@ class DesktopController(QObject):
         parent: QObject | None = None,
         *,
         evaluation_mode: str = "full",
+        model_region: CaptureRegion | None = None,
+        require_local_rag: bool = False,
     ) -> None:
         super().__init__(parent)
         self.session_manager = session_manager or SessionManager()
         self.frame_processor = frame_processor
         self.audio_processor = audio_processor
+        self.audio_enabled = True
         self.context_qa = context_qa
         self._evaluation_mode = evaluation_mode
         self._mode_factory: Callable[[str], _ModeModules] | None = None
         self._mode_modules: _ModeModules | None = None
         self._preparing_modules: _ModeModules | None = None
+        self._cancel_model_preparation = False
         self._model_status = "ready"
+        self._model_region = model_region
+        self._require_local_rag = require_local_rag
         self._closing = False
         self._session: SessionResources | None = None
         self._state = SessionState.IDLE
@@ -154,6 +161,14 @@ class DesktopController(QObject):
     def model_status(self) -> str:
         return self._model_status
 
+    @property
+    def model_stages(self) -> tuple[str, ...]:
+        return tuple(name for name, _ in self._preparation_stages(self._mode_modules)) if self._mode_modules else ()
+
+    @property
+    def can_retry_models(self) -> bool:
+        return not self._closing and not self._fatal_runtime_error and self._state == SessionState.IDLE
+
     def set_evaluation_mode(self, mode: str) -> None:
         if mode not in EVALUATION_MODES:
             raise ValueError(f"unknown evaluation mode: {mode}")
@@ -194,6 +209,7 @@ class DesktopController(QObject):
                 or self._state != SessionState.IDLE or self._pending_operation is not None):
             return
         self._preparing_modules = modules
+        self._cancel_model_preparation = False
         worker = FunctionWorker("prepare_models", lambda: self._prepare_mode_models(modules))
         self._workers["prepare_models"] = worker
         worker.signals.completed.connect(self._on_models_prepared, Qt.ConnectionType.QueuedConnection)
@@ -201,27 +217,54 @@ class DesktopController(QObject):
         self._set_model_status("preparing")
         self._pool.submit(worker.run)
 
-    def _prepare_mode_models(self, modules: _ModeModules) -> None:
-        started = perf_counter()
+    def cancel_model_preparation(self) -> bool:
+        """Skip subsequent preparation stages after the current one returns."""
+        if self._preparing_modules is None:
+            return False
+        self._cancel_model_preparation = True
+        return True
+
+    def _preparation_stages(self, modules: _ModeModules) -> list[tuple[str, Callable[[], None]]]:
         stages = list(modules.rag_models)
         if not modules.frame.capture_settings["store_every_frame"]:
-            stages.insert(0, ("frame", modules.frame.prepare_model))
-        stages.insert(1, ("whisper", self._prepare_automatic_audio))
+            stages.insert(0, ("frame", lambda: modules.frame.prepare_model(self._model_region)))
+        if self.audio_enabled:
+            stages.insert(1, ("whisper", self._prepare_automatic_audio))
         if modules.frame.capture_settings["store_every_frame"] and self._require_gpu_audio:
             from .runtime import require_nvidia_gpu
 
             stages.insert(0, ("NVIDIA", require_nvidia_gpu))
-        for name, prepare in stages:
-            if self._closing or modules is not self._mode_modules or modules.prepared:
+        if self._require_local_rag and not any(name == "RAG 임베딩" for name, _ in stages):
+            def missing_rag() -> None:
+                raise RuntimeError("로컬 RAG 임베딩을 사용할 수 없습니다. 런처에서 평가용 설치 상태를 확인하세요.")
+
+            stages.append(("RAG 임베딩", missing_rag))
+        return stages
+
+    def _prepare_mode_models(self, modules: _ModeModules) -> None:
+        if modules.prepared:
+            return
+        started = perf_counter()
+        for name, prepare in self._preparation_stages(modules):
+            if self._closing or self._cancel_model_preparation or modules is not self._mode_modules:
                 return
+            if name in modules.prepared_stages:
+                continue
             stage_started = perf_counter()
             log.info("model %s preparation started", name)
-            prepare()
+            self.model_stage_changed.emit(name, "preparing")
+            try:
+                prepare()
+            except Exception:
+                self.model_stage_changed.emit(name, "failed")
+                raise
+            modules.prepared_stages.add(name)
+            self.model_stage_changed.emit(name, "ready")
             finished = perf_counter()
             log.info("model %s preparation_ms=%.1f", name, (finished - stage_started) * 1000)
             if self._shown_at is not None:
                 log.info("model %s window_to_ready_ms=%.1f", name, (finished - self._shown_at) * 1000)
-        if not self._closing and modules is self._mode_modules:
+        if not self._closing and not self._cancel_model_preparation and modules is self._mode_modules:
             self._preopen_audio()
             modules.prepared = True
             log.info("model preparation_total_ms=%.1f", (perf_counter() - started) * 1000)
@@ -239,6 +282,9 @@ class DesktopController(QObject):
         self._preparing_modules = None
         self._workers.pop("prepare_models", None)
         if self._closing:
+            return
+        if self._cancel_model_preparation:
+            self._set_model_status("pending")
             return
         if modules is not self._mode_modules:
             self.prepare_models()
@@ -370,7 +416,9 @@ class DesktopController(QObject):
                     if self._closing:
                         self._rollback_start(session)
                         return
-                    modules.frame.prepare_model(region)
+                    if (self._model_region is None or
+                            (region.width, region.height) != (self._model_region.width, self._model_region.height)):
+                        modules.frame.prepare_model(region)
                     log.info("recording model_check_ms=%.1f", (perf_counter() - stage_started) * 1000)
                 stage_started = perf_counter()
                 self.frame_processor.set_region(region)
@@ -710,7 +758,8 @@ def production_controller(parent: QObject | None = None, *,
                           evaluation_mode: str | None = None,
                           session_manager: SessionManager | None = None,
                           on_observation=None, on_context_available=None,
-                          capture_backend=None) -> DesktopController:
+                          capture_backend=None, model_region: CaptureRegion | None = None,
+                          require_local_rag: bool = False) -> DesktopController:
     """Compose session modules and defer model loading until the window is shown."""
     from context_qa import create_context_qa
     from frame_processing import FrameProcessor
@@ -791,7 +840,8 @@ def production_controller(parent: QObject | None = None, *,
 
     modules = make_mode(evaluation_mode)
     controller = DesktopController(modules.frame, audio, modules.context, session_manager,
-                                   parent=parent, evaluation_mode=evaluation_mode)
+                                   parent=parent, evaluation_mode=evaluation_mode,
+                                   model_region=model_region, require_local_rag=require_local_rag)
     controller._mode_factory = make_mode
     controller._apply_mode(evaluation_mode, modules)
     controller.uses_real_qa = not fake_llm
