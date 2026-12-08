@@ -98,12 +98,13 @@ try {
     Initialize-ClueVenv
 
     $clueGpu = [bool]$PaddleWheel
-    if (-not $CpuOnly -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-        $clueNvidiaList = & nvidia-smi --list-gpus 2>$null
-        $clueGpu = $clueGpu -or ($LASTEXITCODE -eq 0 -and $clueNvidiaList -match '^GPU ')
-    }
     if (-not $CpuOnly -and -not $clueGpu) {
-        throw 'CLUE 서비스에는 CUDA 12.9 호환 NVIDIA GPU와 드라이버가 필요합니다. 드라이버 설치 후 다시 실행하세요.'
+        $clueGpuProfile = & $cluePython -c "from desktop_app.runtime import nvidia_gpus; print(int(bool(nvidia_gpus())))"
+        if ($LASTEXITCODE -ne 0) { throw '실행 장치를 확인하지 못했습니다.' }
+        $clueGpu = $clueGpuProfile -eq '1'
+    }
+    if (-not $clueGpu) {
+        Write-Host 'NVIDIA GPU를 사용하지 않아 CPU 실행 환경을 준비합니다.'
     }
     if (-not $ModelsOnly) {
         Write-Host 'Python 패키지를 준비합니다.'

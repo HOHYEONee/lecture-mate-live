@@ -20,8 +20,9 @@ Python 3.12 x64와 Python Launcher를 설치한 뒤 프로젝트 루트에서 **
 
 설치는 프로젝트의 가상환경 `.venv312`와
 프로젝트의 `models/`, `.cache/`를 사용하고, NVIDIA 드라이버나 시스템 PATH를
-수정하지 않습니다. 서비스 설치는 CUDA 12.9를 지원하는 NVIDIA GPU와 드라이버를 요구합니다.
-`nvidia-smi` 장치 확인을 통과하면 GPU 휠과 GPU 모델을 준비합니다. 실제 호환성은 앱의 모델별 워밍업으로 판정합니다.
+수정하지 않습니다. `nvidia-smi`에서 NVIDIA GPU가 확인되면 CUDA 12.9용 GPU 휠과 GPU 모델을 준비합니다.
+실제 호환성은 앱의 모델별 워밍업으로 판정합니다. NVIDIA GPU가 확인되지 않으면 같은 실행기가
+CPU용 의존성과 Whisper base, MiniLM을 준비합니다. CPU 실행에서는 경량 화면 분류기와 CPU 음성 전사를 사용합니다.
 공통 최소 VRAM 수치는 아직 확정하지 않았습니다. 아래 검증 사례와 실행 진단을 참고하세요.
 
 개발 또는 설치 진단은 PowerShell에서 실행합니다.
@@ -31,7 +32,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diagnose
 ```
 
-`-CpuOnly`는 개발용 CPU 프로필입니다. 이 프로필은 별도로 `run-demo.ps1 -Development`와 개발 환경 옵션을 사용합니다. `-SkipModels`는 이미 모델을 갖고 있거나
+`-CpuOnly`는 설치 시 CPU용 의존성과 모델만 준비하는 옵션입니다. `-SkipModels`는 이미 모델을 갖고 있거나
 네트워크 연결 없이 GUI만 점검할 때 사용합니다. Python Launcher 대신 Python 실행 파일을
 직접 사용하려면 `-PythonExecutable <경로>`를 지정합니다.
 

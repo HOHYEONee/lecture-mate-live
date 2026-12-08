@@ -57,10 +57,21 @@ class SentenceTransformerEmbedder:
     def prepare(self):
         if self._model is None:
             from sentence_transformers import SentenceTransformer
+
+            model, revision = self._model_id, self._revision
+            if self._local_files_only and not Path(model).is_dir():
+                from huggingface_hub import try_to_load_from_cache
+
+                config = try_to_load_from_cache(
+                    model, "config.json", revision=revision, cache_dir=self._cache_folder,
+                )
+                if isinstance(config, str) and Path(config).is_file():
+                    # Load every component from the same snapshot, including the tokenizer.
+                    model, revision = str(Path(config).parent), None
             self._model = SentenceTransformer(
-                self._model_id, device=self._device, cache_folder=self._cache_folder,
+                model, device=self._device, cache_folder=self._cache_folder,
                 trust_remote_code=False, local_files_only=self._local_files_only,
-                revision=self._revision,
+                revision=revision,
             )
 
     # [내부 → 반환(벡터 목록)] 텍스트를 인코딩하고 부모 청크의 대표 벡터만 반환한다.

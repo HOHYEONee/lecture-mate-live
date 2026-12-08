@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QSettings, QTimer, Qt
 from PySide6.QtGui import QContextMenuEvent, QPixmap, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from audio_processing import AudioProcessor
 from audio_processing.chunks import AudioBlock, SpeechSpan
@@ -36,6 +36,8 @@ from desktop_app.controller import default_controller
 from desktop_app.main import PrivateLogFormatter, load_project_environment
 from desktop_app.main_window import ConversationView, MainWindow
 from desktop_app.region_selector import RegionSelector
+from desktop_app.api_key_dialog import ApiKeyDialog
+from desktop_app.styles import ClueDialog
 from desktop_app.tutorial import TutorialDialog
 from desktop_app.window_selector import WindowSelectionDialog
 from frame_processing import FrameProcessor
@@ -683,8 +685,8 @@ class DesktopControllerTests(unittest.TestCase):
                 patch.object(TutorialDialog, "exec", lambda dialog: run_guide(dialog)),
             ):
                 QTimer.singleShot(0, lambda: window.findChild(
-                    QMessageBox, "firstRunTutorialPrompt"
-                ).defaultButton().click())
+                    ClueDialog, "firstRunTutorialPrompt"
+                ).findChild(QPushButton, "clueDialogPrimary").click())
                 window.show_first_run_tutorial()
                 self.assertEqual(local_settings().value("tutorial/version", 0, int), 2)
                 second_window = MainWindow(controller)
@@ -702,7 +704,7 @@ class DesktopControllerTests(unittest.TestCase):
             settings.value.return_value = 0
 
             def decline_prompt():
-                window.findChild(QMessageBox, "firstRunTutorialPrompt").escapeButton().click()
+                window.findChild(ClueDialog, "firstRunTutorialPrompt").findChild(QPushButton, "skipTutorial").click()
 
             QTimer.singleShot(0, decline_prompt)
             window.show_first_run_tutorial()
@@ -721,8 +723,8 @@ class DesktopControllerTests(unittest.TestCase):
             settings = settings_factory.return_value
             settings.value.return_value = 0
             QTimer.singleShot(0, lambda: window.findChild(
-                QMessageBox, "firstRunTutorialPrompt"
-            ).defaultButton().click())
+                ClueDialog, "firstRunTutorialPrompt"
+            ).findChild(QPushButton, "clueDialogPrimary").click())
             window.show_first_run_tutorial()
             settings.setValue.assert_called_once_with("tutorial/version", 2)
             settings.value.return_value = 2
@@ -731,10 +733,13 @@ class DesktopControllerTests(unittest.TestCase):
             self.app.processEvents()
 
             button = window.info_button
-            self.assertEqual(button.toolTip(), "사용 안내")
+            self.assertEqual(button.toolTip(), "API 키 설정 및 사용 안내")
             self.assertFalse(button.icon().isNull())
             self.assertEqual(button.iconSize(), window.mode_button.iconSize())
-            with patch.object(QMessageBox, "exec") as extra_prompt:
+            with (
+                patch.object(QMessageBox, "exec") as extra_prompt,
+                patch.object(ApiKeyDialog, "exec", return_value=ApiKeyDialog.SHOW_GUIDE),
+            ):
                 for count, show in enumerate((window.showNormal, window.showFullScreen, window._toggle_chat_only), 2):
                     show()
                     self.app.processEvents()
@@ -750,21 +755,104 @@ class DesktopControllerTests(unittest.TestCase):
         window = MainWindow(controller)
         self.addCleanup(window.close)
         self.addCleanup(controller.shutdown)
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, clear=True):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
             path = Path(folder) / ".env"
             path.write_text("CLUE_MODEL=example\n", encoding="utf-8")
-            with (
-                patch("desktop_app.settings.PROJECT_ENV_FILE", path),
-                patch("desktop_app.main_window.QInputDialog.getText",
-                      side_effect=[("first-test-key", True), ("second-test-key", True)]) as dialog,
-            ):
-                window.settings_button.click()
-                window.settings_button.click()
-            self.assertEqual(dialog.call_count, 2)
-            self.assertTrue(all(call.args[-1] == QLineEdit.EchoMode.Password for call in dialog.call_args_list))
+            shown_dialogs = []
+
+            def enter_key(key):
+                dialog = self.app.activeModalWidget()
+                shown_dialogs.append((dialog.isVisible(), dialog.key_input.isHidden(), dialog.key_input.echoMode()))
+                if dialog.key_input.isHidden():
+                    dialog.change_button.click()
+                dialog.key_input.setText(key)
+                dialog.save_button.click()
+
+            with patch("desktop_app.settings.PROJECT_ENV_FILE", path):
+                for show, key in ((window.showNormal, "first-test-key"),
+                                  (window.showFullScreen, "second-test-key")):
+                    show()
+                    self.app.processEvents()
+                    QTimer.singleShot(0, lambda: enter_key(key))
+                    window.info_button.click()
+            self.assertEqual(shown_dialogs, [
+                (True, False, QLineEdit.EchoMode.Password),
+                (True, True, QLineEdit.EchoMode.Password),
+            ])
             self.assertEqual(os.environ["OPENAI_API_KEY"], "second-test-key")
             self.assertIn("CLUE_MODEL=example", path.read_text(encoding="utf-8"))
             self.assertNotIn("second-test-key", window.conversation.toPlainText())
+
+    def test_first_run_key_step_only_appears_when_key_is_needed(self) -> None:
+        controller, *_ = self.make_controller()
+        controller.uses_real_qa = True
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+
+        def save_key(dialog):
+            self.assertIs(dialog.parentWidget(), window)
+            self.assertFalse(window.findChild(TutorialDialog).isVisible())
+            dialog.key_input.setText("한글")
+            dialog.save_button.click()
+            self.assertFalse(dialog.error.isHidden())
+            dialog.key_input.setText("tutorial-fixture")
+            dialog.save_button.click()
+            return dialog.result()
+
+        def run_guide(dialog):
+            self.assertEqual(dialog.progress.value(), 1)
+            dialog.next.click()
+            self.assertEqual(dialog.result(), TutorialDialog.REQUEST_API_KEY)
+            return dialog.result()
+
+        def resume_guide(dialog):
+            self.assertEqual(dialog.progress.value(), 2)
+            self.assertEqual(dialog.progress.maximum(), 6)
+            return dialog.result()
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            guide_sessions = iter((run_guide, resume_guide))
+            with (
+                patch("desktop_app.settings.PROJECT_ENV_FILE", Path(folder) / ".env"),
+                patch.object(TutorialDialog, "exec", lambda dialog: next(guide_sessions)(dialog)),
+                patch.object(ApiKeyDialog, "exec", save_key),
+            ):
+                window._show_tutorial(first_run=True)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "tutorial-fixture")
+            self.assertIn("tutorial-fixture", (Path(folder) / ".env").read_text(encoding="utf-8"))
+
+            def check_saved_dialog(dialog):
+                self.assertTrue(dialog.key_input.isHidden())
+                self.assertEqual(dialog.key_input.text(), "")
+                return dialog.result()
+
+            with patch.object(ApiKeyDialog, "exec", check_saved_dialog):
+                window._show_info()
+
+            def check_guide(dialog):
+                self.assertEqual(dialog.progress.maximum(), 6)
+                return dialog.result()
+
+            with patch.object(TutorialDialog, "exec", check_guide), patch.object(ApiKeyDialog, "exec") as popup:
+                window._show_tutorial(first_run=True)
+                popup.assert_not_called()
+
+    def test_gear_shows_window_status_instead_of_api_key_settings(self) -> None:
+        controller, *_ = self.make_controller()
+        window = MainWindow(controller)
+        self.addCleanup(window.close)
+        window.showFullScreen()
+
+        def inspect_status(dialog):
+            self.assertEqual(dialog.objectName(), "windowStatusDialog")
+            rows = [label.text() for label in dialog.findChildren(QLabel)]
+            self.assertTrue(any("전체 화면" in row for row in rows))
+            self.assertTrue(any("캡처 대상" in row for row in rows))
+            self.assertEqual(dialog.size(), TutorialDialog(window).size())
+            return dialog.result()
+
+        with patch.object(ClueDialog, "exec", inspect_status):
+            window._show_window_status()
 
     def test_missing_key_keeps_capture_running_without_opening_key_dialog(self) -> None:
         controller, _, _, context = self.make_controller()
@@ -778,7 +866,7 @@ class DesktopControllerTests(unittest.TestCase):
             controller.start_session(CaptureRegion(0, 0, 640, 480), "default")
             self.wait_operation(controller, "start")
             window.question_input.setPlainText("What is shown?")
-            with patch("desktop_app.main_window.QInputDialog.getText") as dialog:
+            with patch.object(ApiKeyDialog, "exec") as dialog:
                 QTest.keyClick(window.question_input, Qt.Key.Key_Return)
             dialog.assert_not_called()
             self.assertIn("API 키 설정", window.conversation.toPlainText())
@@ -821,9 +909,14 @@ class DesktopControllerTests(unittest.TestCase):
                 self.assertEqual(controller.state, SessionState.RUNNING)
                 self.assertEqual(controller.session.session_id, session_id)
                 self.assertIsNone(window._draft_id)
+                def save_replacement(dialog):
+                    dialog.key_input.setText("replacement-fixture")
+                    dialog.save_button.click()
+                    return dialog.result()
+
                 with (
                     patch("desktop_app.settings.PROJECT_ENV_FILE", Path(folder) / ".env"),
-                    patch("desktop_app.main_window.QInputDialog.getText", return_value=("replacement-fixture", True)),
+                    patch.object(ApiKeyDialog, "exec", save_replacement),
                 ):
                     window.api_key_action.click()
                 self.assertFalse(window.api_key_notice.isVisible())

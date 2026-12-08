@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
 ```
 
-기본 실행은 **CLUE Full**입니다. 창을 먼저 열고 필요 모델을 준비하며, NVIDIA GPU에서 PP-DocLayout_plus-L과 Whisper Large-v3-turbo를 실행합니다. 임베딩과 SSIM은 CPU를 사용합니다. GPU나 오디오 장치 준비에 실패하면 원인을 표시하고 해당 수집 시작을 막습니다. 사용 가능한 장치는 앱과 실행 진단에서 확인할 수 있습니다. 검증 환경과 요구사항은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md)를 참고하세요.
+기본 실행은 **CLUE Full**입니다. 창을 먼저 열고 필요한 모델을 준비합니다. NVIDIA GPU가 확인되면 PP-DocLayout_plus-L과 Whisper Large-v3-turbo를 사용합니다. GPU가 확인되지 않으면 경량 화면 분류기와 Whisper base로 CPU에서 실행합니다. 임베딩과 SSIM은 두 환경에서 CPU를 사용합니다. 모델이나 오디오 장치 준비에 실패하면 앱에서 원인을 확인할 수 있습니다. [Windows 설치 안내](INSTALL-dependencies-win-py312.md)
 
 평가 시에는 앱 상단의 모드 메뉴에서 **Recent-window**를 선택합니다. 세션별 응답 시간, 토큰·비용, 프레임 저장량과 선택한 맥락은 분석기에서 확인할 수 있습니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
 

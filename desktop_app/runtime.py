@@ -228,18 +228,21 @@ def automatic_audio_options(gpu_model: str, notice, *, allow_cpu: bool = True):
         )), f"음성 {'GPU ' + str(probe.get('index', 0)) if device == 'cuda' else 'CPU'} · {model_name} · {probe['compute_type']}"
 
 
-def missing_service_packages() -> list[str]:
+def missing_service_packages(*, gpu: bool = True) -> list[str]:
     from importlib.metadata import PackageNotFoundError, requires, version
     from importlib.util import find_spec
 
     # Check import availability without starting Qt, CUDA or any inference libraries.
     modules = (
         "PySide6", "markdown_it", "dotenv", "mss", "cv2", "numpy", "scipy",
-        "paddle", "paddleocr", "paddlex", "av", "faster_whisper", "ctranslate2",
+        "av", "faster_whisper", "ctranslate2",
         "pyaudiowpatch", "kiwipiepy", "kiwipiepy_model", "openai", "torch",
         "sentence_transformers", "transformers", "huggingface_hub",
     )
     missing = [module for module in modules if find_spec(module) is None]
+    if not gpu:
+        return missing
+    missing.extend(module for module in ("paddle", "paddleocr", "paddlex") if find_spec(module) is None)
     try:
         paddle_requirements = requires("paddlepaddle-gpu") or []
     except PackageNotFoundError:
@@ -258,17 +261,19 @@ def missing_service_packages() -> list[str]:
     return missing
 
 
-def missing_service_models() -> list[str]:
+def missing_service_models(*, gpu: bool = True) -> list[str]:
     from frame_processing.classification import DEFAULT_MODEL_DIR, MODEL_FILES
     from rag.embeddings import default_embedding_is_ready
 
     missing = []
+    whisper = GPU_WHISPER if gpu else CPU_WHISPER
     try:
-        local_whisper_model(GPU_WHISPER)
+        local_whisper_model(whisper)
     except FileNotFoundError:
-        missing.append(f"Whisper {GPU_WHISPER}")
-    missing.extend(str(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES
-                   if not has_model_file(DEFAULT_MODEL_DIR / name))
+        missing.append(f"Whisper {whisper}")
+    if gpu:
+        missing.extend(str(DEFAULT_MODEL_DIR / name) for name in MODEL_FILES
+                       if not has_model_file(DEFAULT_MODEL_DIR / name))
     if not default_embedding_is_ready():
         missing.append("MiniLM")
     return missing

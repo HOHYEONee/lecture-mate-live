@@ -19,10 +19,8 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
-    QInputDialog,
     QLabel,
     QHBoxLayout,
-    QLineEdit,
     QMainWindow,
     QDialog,
     QMessageBox,
@@ -43,11 +41,12 @@ from interface_spec.contracts import (
     CaptureRegion,
     SessionState,
 )
+from context_qa.llm import openai_api_key_error
 
+from .api_key_dialog import ApiKeyDialog
 from .controller import DesktopController, EVALUATION_MODES
 from .region_selector import RegionSelector
-from .settings import save_openai_api_key
-from .styles import style_vertical_scrollbar
+from .styles import ClueDialog, style_vertical_scrollbar
 from .tutorial import TutorialDialog
 from .window_selector import WindowSelectionDialog
 
@@ -547,15 +546,15 @@ class MainWindow(QMainWindow):
         self._set_icon_button(self.session_button, "play")
         self._set_icon_button(self.stop_button, "square")
         self.settings_button = QPushButton()
-        self.settings_button.setToolTip("OpenAI API 키 설정")
-        self.settings_button.setAccessibleName("OpenAI API 키 설정")
+        self.settings_button.setToolTip("현재 창 및 수집 상태")
+        self.settings_button.setAccessibleName("현재 창 및 수집 상태")
         self._set_icon_button(self.settings_button, "settings")
-        self.settings_button.clicked.connect(self._edit_openai_api_key)
+        self.settings_button.clicked.connect(self._show_window_status)
         self.info_button = QPushButton()
-        self.info_button.setToolTip("사용 안내")
-        self.info_button.setAccessibleName("사용 안내")
+        self.info_button.setToolTip("API 키 설정 및 사용 안내")
+        self.info_button.setAccessibleName("API 키 설정 및 사용 안내")
         self._set_icon_button(self.info_button, "info")
-        self.info_button.clicked.connect(self._show_tutorial)
+        self.info_button.clicked.connect(self._show_info)
         self.mic_button = QPushButton()
         self.mic_button.setToolTip("오디오 입력 상태")
         self._set_icon_button(self.mic_button, "mic")
@@ -1129,18 +1128,26 @@ class MainWindow(QMainWindow):
         if settings.value("tutorial/version", 0, int) > 0:
             return
 
-        dialog = QMessageBox(self)
+        dialog = ClueDialog(self, "CLUE 사용 안내")
         dialog.setObjectName("firstRunTutorialPrompt")
-        dialog.setWindowTitle("CLUE 사용 안내")
-        dialog.setText("CLUE 사용법을 볼까요?")
-        show_tutorial = dialog.addButton("사용법 보기", QMessageBox.ButtonRole.AcceptRole)
-        skip = dialog.addButton("건너뛰기", QMessageBox.ButtonRole.RejectRole)
-        dialog.setDefaultButton(show_tutorial)
-        dialog.setEscapeButton(skip)
+        dialog.add_heading("CLUE 사용법을 볼까요?")
+        dialog.content.addWidget(QLabel("화면 캡처, 음성 수집, AI 질의응답 사용법을 안내합니다."))
+        dialog.content.addStretch()
+        footer = QHBoxLayout()
+        skip = QPushButton("건너뛰기")
+        skip.setObjectName("skipTutorial")
+        skip.clicked.connect(dialog.reject)
+        show = QPushButton("사용법 보기")
+        show.setObjectName("clueDialogPrimary")
+        show.setDefault(True)
+        show.clicked.connect(dialog.accept)
+        footer.addWidget(skip)
+        footer.addStretch()
+        footer.addWidget(show)
+        dialog.content.addLayout(footer)
 
-        dialog.exec()
-        if dialog.clickedButton() is show_tutorial:
-            self._show_tutorial()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._show_tutorial(first_run=True)
         settings.setValue("tutorial/version", 2)
         dialog.deleteLater()
 
@@ -1152,34 +1159,65 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _edit_openai_api_key(self) -> None:
+        self._show_api_key_dialog()
+
+    def _show_api_key_dialog(self, *, offer_guide: bool = False) -> int:
         if self._awaiting_question_id is not None:
-            return
-        key, accepted = QInputDialog.getText(
-            self, "OpenAI API 키", "이 PC에서 사용할 API 키를 입력하세요.",
-            QLineEdit.EchoMode.Password,
-        )
-        if not accepted:
-            return
-        try:
-            save_openai_api_key(key)
-        except ValueError as exc:
-            self._api_key_issue = str(exc)
-        except OSError:
-            self._api_key_issue = "API 키를 저장할 수 없습니다. 설치 폴더의 쓰기 권한을 확인하세요."
-        else:
+            return QDialog.DialogCode.Rejected
+        issue = self._api_key_issue or self.controller.openai_api_key_issue
+        saved = not issue and openai_api_key_error(os.environ.get("OPENAI_API_KEY", "")) is None
+        dialog = ApiKeyDialog(self, offer_guide=offer_guide, issue=issue, saved=saved)
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result == QDialog.DialogCode.Accepted:
             self._api_key_issue = ""
             self._show_runtime_notice("OpenAI API 키를 이 PC에 저장했습니다.")
             self._update_buttons()
             if self.question_input.isEnabled():
                 self.question_input.setFocus()
-            return
-        self._update_api_key_notice()
-        self._show_error(self._api_key_issue)
+        return result
 
     @Slot()
-    def _show_tutorial(self) -> None:
-        dialog = TutorialDialog(self)
+    def _show_window_status(self) -> None:
+        dialog = ClueDialog(self, "CLUE 창 및 수집 상태")
+        dialog.setObjectName("windowStatusDialog")
+        dialog.add_heading("현재 창 및 수집 상태")
+        window_mode = "전체 화면" if self.isFullScreen() else "최대화" if self.isMaximized() else "일반 창"
+        layout_mode = "채팅 전용" if self._chat_only else "미리보기 및 채팅"
+        settings = (
+            ("창 모드", f"{window_mode} · {layout_mode}"),
+            ("캡처 대상", self.region_label.text()),
+            ("수집 상태", self.collection_label.text()),
+            ("평가 모드", EVALUATION_MODES[self.controller.evaluation_mode]),
+        )
+        for name, value in settings:
+            row = QLabel(f"{name}  ·  {value}")
+            row.setTextFormat(Qt.TextFormat.PlainText)
+            row.setWordWrap(True)
+            dialog.content.addWidget(row)
+        dialog.content.addStretch()
+        close = QPushButton("닫기")
+        close.setObjectName("clueDialogPrimary")
+        close.clicked.connect(dialog.accept)
+        dialog.content.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
+        dialog.deleteLater()
+
+    @Slot()
+    def _show_info(self) -> None:
+        if self._awaiting_question_id is not None:
+            self._show_tutorial()
+        elif self._show_api_key_dialog(offer_guide=True) == ApiKeyDialog.SHOW_GUIDE:
+            self._show_tutorial()
+
+    def _show_tutorial(self, *, first_run: bool = False) -> None:
+        dialog = TutorialDialog(
+            self, include_api_key_step=first_run and self.controller.needs_openai_api_key,
+        )
+
+        if dialog.exec() == TutorialDialog.REQUEST_API_KEY:
+            self._show_api_key_dialog(offer_guide=True)
+            dialog.exec()
         dialog.deleteLater()
 
     @Slot(str)
@@ -1195,7 +1233,6 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _set_question_busy(self, busy: bool) -> None:
-        self.settings_button.setEnabled(not busy)
         self.api_key_action.setEnabled(not busy)
         self.question_input.setEnabled(not busy and self.controller.state == SessionState.RUNNING)
         self.send_button.setEnabled(busy or self.controller.state == SessionState.RUNNING)
@@ -1292,7 +1329,6 @@ class MainWindow(QMainWindow):
 
     def _update_buttons(self) -> None:
         state = self.controller.state
-        self.settings_button.setEnabled(self._awaiting_question_id is None)
         self._update_api_key_notice()
         can_select_mode = self.controller.can_select_evaluation_mode
         self.evaluation_mode_select.setEnabled(can_select_mode)
