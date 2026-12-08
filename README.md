@@ -1,40 +1,123 @@
-# CLUE — lecture-mate-live
+# CLUE — Lecture Mate Live
 
-CLUE는 온라인 강의 화면과 시스템 오디오를 수집하고, 학습자가 현재 화면과 지난 강의 내용에 대해 질문할 수 있게 돕는 Windows 데스크톱 AI 학습 파트너입니다.
+**온라인 강의의 실시간 맥락을 이해하는 멀티모달 AI 학습 파트너**
 
-가천대학교 P-실무프로젝트 SW1분반 1조 · Windows x64 · Python 3.12 · 모듈 계약 v1.6
+CLUE는 온라인 강의의 화면과 음성을 실시간으로 수집하고, 학습자가 별도의 자료 첨부나 맥락 설명 없이 강의 내용에 대해 질문할 수 있도록 지원하는 Windows 데스크톱 애플리케이션입니다. 현재 화면뿐 아니라 이전 강의 내용과 대화 이력을 활용하여 답변합니다.
 
-## 설치 및 실행
+가천대학교 P-실무프로젝트 · SW1분반 1조 · 팀 CLUE
 
-1. Windows x64에 **Python 3.12**와 Python Launcher, CUDA 12.9를 지원하는 NVIDIA 드라이버를 설치합니다.
-2. 저장소를 내려받고 루트에서 **`CLUE 실행.vbs`**를 더블클릭합니다. 설치나 복구가 필요하면 진행 창이 열립니다. 준비가 끝나면 CLUE가 자동으로 시작되고 이후에는 콘솔 창 없이 실행됩니다.
-3. 앱의 도구 모음에서 **OpenAI API 키 설정**을 열어 키를 저장합니다. 키를 등록하기 전에도 화면과 음성 수집을 사용할 수 있습니다.
-4. 강의 창 또는 화면 영역을 선택하고 수집을 시작합니다. 녹화 중 질문을 입력하면 응답이 스트리밍됩니다.
+## 1. 실행 환경
 
-개발·디버깅 시에는 PowerShell에서 아래 명령을 사용할 수 있습니다.
+| 항목 | 요구사항 및 권장 환경 |
+| --- | --- |
+| 운영체제 | Windows 10/11 (64비트) |
+| Python | Python 3.12 (64비트), Python Launcher |
+| GPU | NVIDIA GeForce GTX 10 시리즈 이상 권장 |
+| GPU 메모리 | 8GB 이상 권장 |
+| NVIDIA 드라이버 | 해당 GPU의 최신 호환 드라이버 권장 |
+| RAM | 16GB 이상 권장 |
+| 저장 공간 | 15GB 이상 여유 공간 권장 |
+| 인터넷 | 초기 설치 및 OpenAI API 사용 시 필요 |
+| API | OpenAI API 키 및 API 사용 권한 |
+
+- GPU, 메모리 및 저장 공간은 원활한 사용을 위한 권장 환경이며, 실제 실행 가능 여부는 GPU와 드라이버의 호환성 및 모델 준비 과정에서 확인됩니다.
+- CUDA Toolkit과 cuDNN을 별도로 설치할 필요는 없습니다. 필요한 CUDA 12.9 호환 런타임과 라이브러리는 자동 설치 과정에서 구성됩니다.
+- 일반 서비스 실행은 NVIDIA GPU 환경을 기준으로 합니다.
+
+## 2. 설치 및 실행
+
+1. [Python 공식 다운로드 페이지](https://www.python.org/downloads/windows/)에서 Python 3.12 Windows 64비트 설치 프로그램을 내려받아 Python Launcher와 함께 설치합니다.
+2. 필요한 경우 [NVIDIA 드라이버 다운로드](https://www.nvidia.com/ko-kr/drivers/)에서 해당 GPU의 최신 호환 드라이버로 업데이트합니다.
+3. [GitHub 저장소](https://github.com/HOHYEONee/lecture-mate-live)의 `main` 브랜치에서 **Code → Download ZIP**을 선택하고 전체 파일을 압축 해제합니다.
+4. 압축을 해제한 폴더에서 **`CLUE 실행.vbs`**를 더블클릭합니다.
+5. 최초 실행 시 필요한 가상환경, 라이브러리 및 AI 모델을 자동으로 설치합니다. 설치가 완료되면 CLUE가 실행됩니다. 이후에도 동일한 파일로 실행할 수 있습니다.
+
+최초 실행은 모델과 패키지 다운로드가 필요하므로 인터넷 연결과 충분한 저장 공간을 확보해 주세요. 실행 파일만 따로 이동하지 말고 프로젝트 폴더 전체를 유지해 주세요.
+
+## 3. 사용 방법
+
+### 3-1. OpenAI API 키 설정
+
+앱 상단 도구 모음의 **OpenAI API 키 설정**에서 사용할 API 키를 입력하고 저장합니다. API 키는 [OpenAI API 플랫폼](https://platform.openai.com/api-keys)에서 발급받을 수 있습니다.
+
+ChatGPT 구독과 OpenAI API 사용료는 별개입니다. API 키와 사용 가능한 결제 및 모델 권한이 필요하며, 실제 질의응답 시 API 사용량에 따라 비용이 발생할 수 있습니다. 키가 없어도 화면과 음성 수집은 사용할 수 있습니다.
+
+### 3-2. 강의 화면 설정 및 수집 시작
+
+1. 시청할 온라인 강의 영상을 엽니다.
+2. CLUE에서 **강의 화면 영역 선택** 또는 상단의 **프로그램 창 선택**을 이용하여 강의 화면을 지정합니다.
+3. 상단의 실행 모드는 기본값인 **CLUE Full**을 유지합니다.
+4. 모델 준비 상태를 확인한 뒤 시작 버튼을 눌러 수집을 시작합니다.
+5. 강의를 재생합니다. CLUE가 화면과 시스템 오디오를 수집하여 질의응답에 필요한 맥락을 구성합니다.
+
+강의 소리는 Windows의 기본 출력 장치를 사용합니다. 강의와 관련 없는 시스템 소리 및 알림이 함께 수집되지 않도록 주의해 주세요.
+
+### 3-3. 강의 내용에 질문하기
+
+강의 시청 중 채팅창에 질문을 입력하고 Enter 또는 전송 버튼을 누릅니다. 답변은 스트리밍으로 표시됩니다.
+
+**질문 예시**
+
+- 지금 화면에 있는 수식이 의미하는 것은 무엇인가요?
+- 방금 설명한 개념을 예시를 들어 다시 설명해 주세요.
+- 아까 설명한 방법과 현재 방법의 차이는 무엇인가요?
+- 이 예제와 비슷한 연습 문제를 만들어 주세요.
+- 이전 답변에서 설명한 방법을 조금 더 자세히 알려주세요.
+
+수집은 상단 버튼으로 일시정지하거나 재개할 수 있으며, 강의가 끝나면 수집 종료 버튼을 누릅니다. 앱 상단의 **사용 안내**에서도 사용 방법을 확인할 수 있습니다.
+
+## 4. 주요 기능 및 시스템 구성
+
+- **이미지 처리:** 1 FPS 화면 캡처, P/C/R 기반 SSIM 프레임 관리와 PP-DocLayout_plus-L 기반 화면 분류.
+- **음성 처리:** WASAPI Loopback 시스템 오디오 수집, faster-whisper Large-v3-turbo 기반 실시간 전사.
+- **맥락 검색:** BM25와 임베딩 기반 Hybrid RAG를 활용한 과거 강의 맥락 검색.
+- **멀티모달 질의응답:** 질문과 관련된 화면, 전사 및 대화 이력을 구성하여 OpenAI Responses API로 답변 생성.
+- **데스크톱 UI:** PySide6 기반 화면 선택, 수집 제어, 스트리밍 채팅.
+
+```mermaid
+flowchart LR
+    A[강의 화면] --> C[프레임 처리 및 관리]
+    B[강의 음성] --> D[음성 전사 및 검색]
+    C --> E[맥락 관리]
+    D --> E
+    F[사용자 질문 및 대화 이력] --> E
+    E --> G[OpenAI Responses API]
+    G --> H[스트리밍 답변]
+```
+
+상세한 모듈 구성 및 연동 방식은 [전체 데이터 흐름](interface_spec/README.md)을 참고해 주세요.
+
+## 5. 오류 발생 시
+
+| 증상 | 확인 및 조치 |
+| --- | --- |
+| 최초 설치 또는 실행 실패 | Python 3.12, 드라이버, 인터넷 연결, 폴더 쓰기 권한, 저장 공간 확인 후 실행 파일 다시 실행 |
+| GPU 또는 모델 준비 실패 | NVIDIA 드라이버 및 사용 가능한 GPU 메모리 확인 |
+| 강의 음성이 수집되지 않음 | Windows 기본 오디오 출력 장치와 강의 음량 확인 |
+| 질문 전송 실패 | API 키, API 사용 권한 및 인터넷 연결 확인 |
+| 기타 오류 | 프로젝트 폴더의 `clue-launch.log` 및 `clue.log` 확인 |
+
+자세한 설치 및 진단 방법은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md)와 [통합 실행 안내](docs/integration-runtime.md)를 참고해 주세요.
+
+## 6. 데이터 저장 및 개인정보
+
+- 화면 프레임, 전사 및 대화 기록은 프로젝트 폴더의 `sessions/`에 로컬 저장됩니다.
+- 질의응답 시 질문과 관련된 이미지, 전사 및 대화 맥락은 OpenAI API 요청에 포함됩니다.
+- API 키는 로컬 설정 파일에 저장되며, 키와 설정 파일을 다른 사람에게 공유하지 않도록 주의해 주세요.
+- 강의 자료는 사용 권한이 있는 콘텐츠를 이용해 주세요.
+
+## 7. 개발 및 평가 참고
+
+일반 사용은 **CLUE Full** 모드를 선택합니다. 비교 실험에서는 앱의 Recent-window 모드 및 별도의 공식 평가 프로그램(`evaluation` 브랜치)을 사용합니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
+
+개발 및 실행 진단 시에는 저장소 루트에서 다음 PowerShell 명령을 사용할 수 있습니다.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-demo.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-demo.ps1 -Diagnose
 ```
 
-기본 실행은 **CLUE Full**입니다. 창을 먼저 열고 필요 모델을 준비하며, NVIDIA GPU에서 PP-DocLayout_plus-L과 Whisper Large-v3-turbo를 실행합니다. 임베딩과 SSIM은 CPU를 사용합니다. GPU나 오디오 장치 준비에 실패하면 원인을 표시하고 해당 수집 시작을 막습니다. 사용 가능한 장치는 앱과 실행 진단에서 확인할 수 있습니다. 검증 환경과 요구사항은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md)를 참고하세요.
-
-평가 시에는 앱 상단의 모드 메뉴에서 **Recent-window**를 선택합니다. 세션별 응답 시간, 토큰·비용, 프레임 저장량과 선택한 맥락은 분석기에서 확인할 수 있습니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
-
-설치 옵션과 환경 진단은 [Windows 설치 안내](INSTALL-dependencies-win-py312.md), 실행 모드와 환경변수는 [통합 실행 안내](docs/integration-runtime.md), 전체 시연 순서는 [멘토링 시연 진행서](docs/mentoring-demo.md)에 정리되어 있습니다.
-
-## 기능과 데이터 흐름
-
-- **화면 수집** — 1FPS 캡처와 P/C/R 기반 SSIM으로 프레임 그룹과 대표 화면을 관리합니다. 질문 입력 시작과 제출 시점의 화면도 저장합니다.
-- **음성 수집과 검색** — Windows WASAPI Loopback으로 시스템 소리를 수집합니다. Whisper 전사는 5초 단위로 처리하며 인접 구간을 1초 겹칩니다. 전사를 문장 단위로 청킹하고 BM25·임베딩 기반 검색 결과를 결합합니다.
-- **질의응답** — 질문 유형에 따라 제출 시각까지의 화면·전사·대화 이력을 선택하고, OpenAI Responses API로 답변을 스트리밍합니다. 수집을 일시정지·재개하거나 진행 중인 답변을 취소할 수 있습니다.
-
-PySide6 앱이 공통 세션 ID·시계·이벤트 큐를 준비합니다. 프레임과 음성 모듈은 관측과 전사를 이벤트 큐로 전달하고, 맥락 관리 모듈이 SQLite 쓰기를 전담합니다. 질문과 답변 이벤트는 앱과 맥락 관리 모듈 사이에서 직접 오갑니다. [전체 데이터 흐름](interface_spec/README.md)
-
-앱 상단에서 `CLUE Full`과 `Recent-window`를 선택합니다. 일반 실행은 `CLUE Full`로 시작합니다. 개발 실행에서는 `CLUE_EVALUATION_MODE`로 초기 평가 모드를 지정할 수 있습니다. 창이 뜨면 선택한 모드에 필요한 모델을 백그라운드에서 준비합니다. [평가 실행 및 결과 추출 가이드](docs/recent-window-evaluation.md)
-
-## 세션 분석기
+### 세션 분석기
 
 `CLUE 세션 분석.cmd`를 더블클릭하거나 아래처럼 분석할 세션을 지정합니다.
 
@@ -46,7 +129,7 @@ python -m scripts.analyze_session .\sessions\SESSION_ID
 
 완료된 Full 세션을 현재 분류기와 선택기로 검토할 때는 `python -m scripts.replay_session --session .\sessions\SESSION_ID`를 실행합니다. 기본 재생은 원본을 보존하고 로컬 보고서를 생성합니다. [저장 세션 재생](context_qa/README.md#저장-세션-재질문-scriptsreplay_sessionpy)
 
-## 개발 문서와 담당
+## 8. 개발 문서와 담당
 
 | 모듈 | 담당 | 문서 |
 | --- | --- | --- |
@@ -57,7 +140,7 @@ python -m scripts.analyze_session .\sessions\SESSION_ID
 
 공통 기반은 [개발 시작 가이드](docs/getting-started.md), [Python 계약](interface_spec/contracts.py), [v1.6 상세 명세](interface_spec/interface_spec_v1.md), [기획서 대비 변경 사항](interface_spec/proposal_changes.md), [세션 기반 코드](core/README.md)에서 확인할 수 있습니다.
 
-## 테스트
+## 9. 개발 테스트
 
 통합 환경을 준비한 뒤 저장소 루트에서 실행합니다. 두 번째 테스트 명령은 분석기를 표준 라이브러리만으로 검증합니다.
 
