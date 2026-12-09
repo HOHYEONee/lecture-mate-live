@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 from ..dataset import QIDS
 from ..storage import read_run
 from .packages import (
-    MAX_IMAGES, Evidence, build_blind, evidence_png, missing_hovie_additional, session_image,
+    MAX_IMAGES, Evidence, build_blind, evidence_png, session_image,
     write_blind, write_original,
 )
 from .store import ScoringStore
@@ -86,16 +86,10 @@ class PackageDialog(QDialog):
             self.store.save_owner(self.run_id, owner)
             evidence = self.store.evidence(self.run_id)
             run = read_run(self.folder)
-            package = build_blind(run, owner, evidence) if blind else None
+            package = build_blind(run, owner, evidence, require_note_ready=True) if blind else None
         except ERRORS as exc:
             self._failure(exc)
             return
-        if missing := missing_hovie_additional(run):
-            QMessageBox.warning(
-                self, "Hovie 30초 추가 평가 미등록",
-                f"다음 문항에 Hovie 30초 추가 평가 기록이 없습니다.\n{', '.join(missing)}\n\n"
-                "현재 기록으로 패키지를 저장할 수 있습니다.",
-            )
         kind = "blind" if blind else "original"
         name, _ = QFileDialog.getSaveFileName(self, "평가 ZIP 저장", f"clue_{kind}_{self.run_id[:8]}.zip", "ZIP (*.zip)")
         if name:
@@ -104,7 +98,7 @@ class PackageDialog(QDialog):
                     write_blind(Path(name), package)
                     self.status.setText(f"블라인드 패키지 저장 완료 · {sum(len(q['answers']) for q in package.questions)}개 답변")
                 else:
-                    write_original(Path(name), self.folder, owner, evidence)
+                    write_original(Path(name), self.folder, owner, evidence, require_note_ready=True)
                     self.status.setText("원본 패키지 저장 완료 · 팀장용")
             except ERRORS as exc:
                 self._failure(exc)

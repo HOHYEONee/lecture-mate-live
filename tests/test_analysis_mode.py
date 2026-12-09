@@ -22,6 +22,7 @@ from final_evaluation.analysis_mode.resources import frame_record, latency, toke
 from final_evaluation.analysis_mode.store import AnalysisStore, Lecture
 from final_evaluation.analysis_mode.xlsx import MAIN, TRUNCATED, write_xlsx
 from final_evaluation.dataset import Dataset, QIDS, TYPES, Question, atomic_json, dumps
+from final_evaluation.hovie import NOTE_READY
 from final_evaluation.scoring.claude import ClaudeScoring
 from final_evaluation.scoring.packages import (
     ORIGINAL, TEAM, Evidence, build_blind, digest, read_blind, write_blind, write_original,
@@ -33,7 +34,7 @@ from test_scoring import PIXEL, fixture, judge_output
 
 ISODATE = "2026-01-05T10:00:00+00:00"
 AUTHOR, TRANSLATOR, REVIEWER, LEADER = TEAM
-TARGETS = {"full": 2, "recent_window": 1, "a": 0, "b": 1, "c": 1, "base_5s": 2, "additional_30s": 2}
+TARGETS = {"full": 2, "recent_window": 1, "a": 0, "b": 1, "c": 1, "base_5s": 2, "additional_30s": 2, NOTE_READY: 2}
 
 
 def run_settings(index=0, *, mock=False):
@@ -56,7 +57,7 @@ def run_settings(index=0, *, mock=False):
     }
 
 
-def synthetic_run(folder, index, *, gaps=False):
+def synthetic_run(folder, index, *, gaps=False, note_ready=False):
     folder.mkdir(parents=True)
     dataset = replace(
         Dataset.draft(), lecture_id=f"SYNTH-{index + 1:02}", title=f"합성 테스트 강의 {index + 1}",
@@ -101,9 +102,9 @@ def synthetic_run(folder, index, *, gaps=False):
                 "api_cost_usd": None if missing else .022 if retried else .01,
             }, status="saved")
         failed = (gaps and index == 0 and qid in ("Q01", "Q03"))
-        store.save_hovie(qid, "base_5s", "" if failed else "합성 외부 답변", None if failed else 3,
-                         None if failed else 5, 5, "합성 표본", failed)
-        if question.question_type == TYPES[-1] and not (gaps and index == 0 and qid == "Q06"):
+        store.save_hovie(qid, NOTE_READY if note_ready else "base_5s", "" if failed else "합성 외부 답변",
+                         None if failed else 3, None if failed else 5, 5, "합성 표본", failed)
+        if not note_ready and question.question_type == TYPES[-1] and not (gaps and index == 0 and qid == "Q06"):
             store.save_hovie(qid, "additional_30s", "합성 별도 답변", 2, 3, 30, "합성 추가", False)
     store.finish("completed")
     return read_run(folder)
@@ -125,14 +126,14 @@ def repack_settings(path, target, settings):
             archive.writestr(name, content)
 
 
-def supply(root, *, gaps=False):
+def supply(root, *, gaps=False, note_ready=False):
     inputs = root / "inputs"
     inputs.mkdir()
     graders = list(TEAM)
     mapped = {}
     for index, owner in enumerate(graders):
         folder = root / uuid4().hex
-        run = synthetic_run(folder, index, gaps=gaps)
+        run = synthetic_run(folder, index, gaps=gaps, note_ready=note_ready)
         shared = {"Q01": Evidence("공통 근거", (PIXEL,))}
         write_original(inputs / f"leader{index}.zip", folder, owner, shared)
         blind_path = root / f"blind{index}.zip"
@@ -418,6 +419,32 @@ class EndToEnd(unittest.TestCase):
         store.freeze_final(1)
         self.assertTrue(analyze(store.review(1))["analysis_final"])
         self.assertEqual(store.review(1).progress()["totals"]["official_lectures"], 4)
+
+    def test_note_ready_protocol_has_six_blind_answers_and_common_submission_timing(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths, _ = supply(root, note_ready=True)
+            store = AnalysisStore(root / "analysis.db", synthetic=True)
+            self.assertTrue(all(row["accepted"] for row in store.import_files(paths.iterdir())))
+            self.resolve(store)
+            store.freeze_humans(1)
+            store.freeze_final(1)
+            review = store.review(1)
+            self.assertTrue(all(len(q["answers"]) == 6 for lecture in review.lectures.values() for q in lecture.questions))
+            totals = review.progress()["totals"]
+            self.assertEqual([totals[key] for key in ("hovie_base", "base_answers", "human_base", "claude_valid")],
+                             [60, 360, 720, 360])
+            self.assertEqual((totals["hovie_additional"], totals["hovie_missing"]), (0, 0))
+            data = analyze(review, repetitions=10)
+            self.assertEqual({row["condition"] for row in data["tables"]["experiment2"]},
+                             {"recent_window", NOTE_READY, "full"})
+            paired_hovie = next(row for row in data["tables"]["paired_comparison"] if row["right"] == NOTE_READY)
+            self.assertAlmostEqual(paired_hovie["first_response_s_difference"], 2.5)
+            self.assertAlmostEqual(paired_hovie["total_response_s_difference"], 1.0)
+            self.assertIn("대리 지표", data["timing_limitation"])
+            graphs = {chart.path: chart for chart in catalogue(data)}
+            self.assertIn("realtime/hovie-standalone", graphs)
+            self.assertNotIn("realtime/hovie-score-change", graphs)
 
     def test_full_synthetic_run_consensus_export_and_reopen(self):
         from PySide6.QtWidgets import QApplication

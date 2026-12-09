@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
     QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .dataset import QIDS, TYPES, atomic_json
+from .dataset import QIDS, atomic_json
+from .hovie import NOTE_READY, read_recorder_file
 from .storage import DB_NAME, LABELS, RunStore, available_after_cutoff, read_run, read_run_header
 
 
@@ -29,9 +30,11 @@ class ResultsTab(QWidget):
         refresh.clicked.connect(self.refresh)
         self.export = QPushButton("원본 결과 JSON 내보내기")
         self.export.clicked.connect(self._export)
-        self.hovie = QPushButton("Hovie 답변 등록")
+        self.hovie = QPushButton("Hovie 수동 등록")
         self.hovie.clicked.connect(self._hovie)
-        for widget in (self.runs, refresh, self.export, self.hovie):
+        self.hovie_import = QPushButton("Hovie Recorder JSON 가져오기")
+        self.hovie_import.clicked.connect(self._import_hovie)
+        for widget in (self.runs, refresh, self.export, self.hovie_import, self.hovie):
             bar.addWidget(widget)
         layout.addLayout(bar)
         scoring = QHBoxLayout()
@@ -94,6 +97,7 @@ class ResultsTab(QWidget):
         qid = self.questions.currentText()
         self.export.setEnabled(self.record is not None)
         self.hovie.setEnabled(self.record is not None)
+        self.hovie_import.setEnabled(self.record is not None)
         self.packages.setEnabled(self.record is not None)
         if self.record is None:
             self.answers.clear()
@@ -107,7 +111,7 @@ class ResultsTab(QWidget):
         if run["status"] == "running" and self.folder != self.active_folder:
             status = "비정상 종료 · 맥락을 다시 이어갈 수 없습니다"
         self.status.setText(f"{status}  /  내부 답변 {sum(row['status'] == 'saved' for row in run['conditions'])}/75"
-                            f"  /  Hovie 기본 {sum(row['variant'] == 'base_5s' for row in run['hovie'])}/15"
+                            f"  /  Hovie 노트 갱신 {sum(row['variant'] == NOTE_READY for row in run['hovie'])}/15"
                             f"  /  버전 {run['dataset']['version'][:12]}")
         question = next((row for row in run["questions"] if row["question_id"] == qid), None)
         conditions = [row for row in run["conditions"] if row["question_id"] == qid]
@@ -117,7 +121,8 @@ class ResultsTab(QWidget):
             result = row["result"] or {}
             answer_rows.append(f"{LABELS[row['condition_id']]} · {row['status']}\n{result.get('answer') or result.get('error_code') or ''}")
         for row in hovie:
-            variant = "Hovie 기본 · 5초" if row["variant"] == "base_5s" else "Hovie 추가 · 30초"
+            variant = {NOTE_READY: "Hovie · 노트 갱신", "base_5s": "Hovie · 이전 5초 조건",
+                       "additional_30s": "Hovie · 이전 30초 조건"}[row["variant"]]
             answer_rows.append(f"{variant}\n{row['record']['answer'] or '답변 실패'}")
         self.answers.setPlainText("\n\n".join(answer_rows))
         ids = {row["answer_id"] for row in conditions}
@@ -140,6 +145,38 @@ class ResultsTab(QWidget):
         dialog = HovieDialog(self.record, max(0, self.questions.currentIndex()), self.folder, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._load()
+
+    def _import_hovie(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(self, "Hovie Recorder 결과 선택", "", "JSON (*.json)")
+        if not name:
+            return
+        store = RunStore(self.folder)
+        try:
+            payload = read_recorder_file(Path(name))
+            plan = store.import_hovie_recorder(payload, preview=True)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Recorder JSON 확인 실패", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Hovie Recorder 가져오기 미리보기")
+        dialog.resize(670, 430)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit(plan.text())
+        details.setReadOnly(True)
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        if plan.can_import:
+            accept = buttons.addButton(f"{len(plan.records)}문항 등록", QDialogButtonBox.ButtonRole.AcceptRole)
+            accept.clicked.connect(dialog.accept)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                done = store.import_hovie_recorder(payload)
+                self._load()
+                QMessageBox.information(self, "Hovie Recorder 가져오기", f"{len(done.records)}문항을 저장했습니다.")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "Recorder JSON 저장 실패", str(exc))
 
     def _packages(self) -> None:
         from .scoring.package_ui import PackageDialog
@@ -190,7 +227,6 @@ class HovieDialog(QDialog):
         self.question = QComboBox()
         self.question.addItems(QIDS)
         self.question.setCurrentIndex(index)
-        self.variant = QComboBox()
         self.text = QLabel()
         self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setWordWrap(True)
@@ -200,7 +236,7 @@ class HovieDialog(QDialog):
         self.instructions = QLabel()
         self.instructions.setWordWrap(True)
         for title, widget in (
-            ("문항", self.question), ("평가 종류", self.variant), ("질문·실행 조건", self.text),
+            ("문항", self.question), ("질문·실행 조건", self.text),
             ("답변 원문", self.answer), ("첫 응답 시간 (초)", self.first), ("전체 응답 시간 (초)", self.total),
             ("질문 전 실제 대기 (초)", self.wait), ("특이사항", self.notes), ("", self.failed),
             ("", self.instructions),
@@ -210,42 +246,29 @@ class HovieDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         form.addWidget(buttons)
-        self.question.currentIndexChanged.connect(self._variants)
-        self.variant.currentIndexChanged.connect(self._fill)
-        self._variants()
-
-    def _variants(self) -> None:
-        q = self.run["dataset"]["questions"][self.question.currentIndex()]
-        self.text.setText(f"{q['question_type']} · {q['reference_time']}\n{q['trigger_condition']}\n{q['question']}")
-        self.variant.blockSignals(True)
-        self.variant.clear()
-        self.variant.addItem("기본 평가 · 5초", "base_5s")
-        if q["question_type"] == TYPES[-1]:
-            self.variant.addItem("최신 맥락 추가 평가 · 30초", "additional_30s")
-        self.variant.blockSignals(False)
+        self.question.currentIndexChanged.connect(self._fill)
         self._fill()
 
     def _fill(self) -> None:
-        qid, variant = self.question.currentText(), self.variant.currentData()
-        entry = next((x["record"] for x in self.run["hovie"] if x["question_id"] == qid and x["variant"] == variant), {})
+        q = self.run["dataset"]["questions"][self.question.currentIndex()]
+        self.text.setText(f"{q['question_type']} · {q['reference_time']}\n{q['trigger_condition']}\n{q['question']}")
+        qid = q["question_id"]
+        entry = next((x["record"] for x in self.run["hovie"]
+                      if x["question_id"] == qid and x["variant"] == NOTE_READY), {})
         self.answer.setPlainText(entry.get("answer", ""))
         self.notes.setPlainText(entry.get("notes", ""))
         self.failed.setChecked(entry.get("failed", False))
         for field, key in ((self.first, "first_response_s"), (self.total, "total_response_s"), (self.wait, "question_wait_s")):
             value = entry.get(key)
             field.setText("" if value is None else str(value))
-        target = 30 if variant == "additional_30s" else 5
-        self.wait.setPlaceholderText(str(target))
-        self.instructions.setText(
-            "앞선 5초 평가의 답변이나 대화가 영향을 주지 않도록 독립된 환경에서 30초 후 질문하세요."
-            if target == 30 else "동일한 강의 맥락에서 5초 대기 후 질문하세요."
-        )
+        self.instructions.setText("연속 질문에서는 추가 갱신이 없으면 질문 전 대기를 비워두세요." if q["follow_up"]
+                                  else "정지 시점의 노트 작성 완료 후 질문하세요. 확인하지 못한 시간은 비워두세요.")
 
     def _save(self) -> None:
         try:
             numbers = tuple(float(field.text()) if field.text().strip() else None
                             for field in (self.first, self.total, self.wait))
-            self.store.save_hovie(self.question.currentText(), self.variant.currentData(), self.answer.toPlainText(),
+            self.store.save_hovie(self.question.currentText(), NOTE_READY, self.answer.toPlainText(),
                                   *numbers, self.notes.toPlainText(), self.failed.isChecked())
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "Hovie 기록 저장 실패", str(exc))

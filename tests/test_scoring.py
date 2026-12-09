@@ -14,6 +14,7 @@ from zipfile import ZipFile
 from zlib import compress, crc32
 
 from final_evaluation.dataset import Dataset, QIDS, RUBRICS, TYPES, Question, dumps
+from final_evaluation.hovie import NOTE_READY
 from final_evaluation.scoring.claude import MAX_BATCH_SIZE, ClaudeScoring, PROMPT_HASH, PROMPT_VERSION, batch_upper_bounds
 from final_evaluation.scoring.packages import (
     TEAM, Evidence, build_blind, digest, missing_hovie_additional, read_blind, write_blind, write_original,
@@ -447,7 +448,7 @@ class ScoringTests(unittest.TestCase):
 
 
 class ScoringUITests(unittest.TestCase):
-    def test_export_warns_for_hovie_30s_missing_but_keeps_blind_package(self):
+    def test_official_export_uses_note_ready_answers_with_no_legacy_warning(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
         from final_evaluation.scoring.claude_ui import ClaudePanel
@@ -463,17 +464,22 @@ class ScoringUITests(unittest.TestCase):
             self.assertEqual(missing_hovie_additional(run), ("Q15",))
             dialog = PackageDialog(folder, root, run)
             dialog.owner.setCurrentIndex(1)
+            with patch.object(dialog, "_failure") as failure:
+                dialog._export(blind=True)
+            self.assertIn("Hovie 노트 갱신", str(failure.call_args.args[0]))
+            store = RunStore(folder)
+            for qid in QIDS:
+                store.save_hovie(qid, NOTE_READY, "노트 갱신 답변", 1, 2, None, "", False)
             for is_blind, name in ((True, "blind.zip"), (False, "original.zip")):
                 output = root / name
                 with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok) as warning, \
                         patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")):
                     dialog._export(blind=is_blind)
-                warning.assert_called_once()
-                self.assertIn("Q15", warning.call_args.args[2])
-                self.assertNotIn("Q09", warning.call_args.args[2])
+                warning.assert_not_called()
                 self.assertTrue(output.is_file())
             package = read_blind(root / "blind.zip")
-            self.assertEqual(sum(len(q["answers"]) for q in package.questions), 92)
+            self.assertEqual({len(q["answers"]) for q in package.questions}, {6})
+            self.assertNotIn("hovie_note_ready", dumps(package.manifest))
             panel = ClaudePanel(root)
             self.assertEqual((panel.size.minimum(), panel.size.value(), panel.size.maximum()), (1, 15, 15))
             panel.close()

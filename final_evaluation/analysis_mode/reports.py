@@ -8,6 +8,7 @@ from uuid import uuid4
 from session_analyzer.report import safe_name, write_csv
 
 from ..dataset import atomic_json
+from ..hovie import NOTE_READY
 from ..storage import utc_now
 from . import VERSION
 from .charts import catalogue, write_chart
@@ -28,7 +29,10 @@ DEFINITIONS = [
     {"metric": "정규화 품질 (%)", "definition": "문항별 0~2 환산 점수 평균 × 50. 유사 문제 총점은 먼저 3으로 나눔"},
     {"metric": "유사 문제 생성 (%)", "definition": "유효 문항의 세 항목 총점 평균 / 6 × 100"},
     {"metric": "정확도 차이 (%p)", "definition": "두 조건 모두 점수가 유효한 동일 일반 문항에서 완전 정답률 차이"},
-    {"metric": "지연 (s)", "definition": "내부는 실제 조건 시작, Hovie는 외부 요청 후 수동 계측. 전송 후 시간은 평가 전용"},
+    {"metric": "조건 시작 지연 (s)", "definition": "CLUE 내부 조건 실제 시작부터 첫 텍스트 또는 성공 완료"},
+    {"metric": "질문 전송 기준 지연 (s)", "definition": "질문 전송부터 첫 텍스트 또는 성공 완료. CLUE 전처리와 스케줄 지연이 이미 포함됨"},
+    {"metric": "Hovie 노트 대기 (s)", "definition": "강의 정지부터 정지 시점 맥락 처리로 판단한 노트 생성 완료까지"},
+    {"metric": "Hovie 시스템 중심 지연 (s)", "definition": "노트 대기와 질문 후 응답시간의 합. 추가 갱신이 없는 연속 질문에서는 질문 후 응답시간"},
     {"metric": "분포", "definition": "표본 SD(n−1), P95 및 사분위수는 순서 통계량 선형 보간. 공란 또는 N/A는 미계측"},
     {"metric": "토큰·비용", "definition": "저장된 usage / 추정 USD만 사용. 캐시와 추론 토큰은 중복 합산하지 않음"},
     {"metric": "절감률 (%)", "definition": "같은 문항의 비교 값이 모두 유효할 때 (Baseline−Full)/Baseline×100"},
@@ -75,6 +79,7 @@ def _lecture_sheets(lecture, data):
         "status": banner(data), "lecture_id": lecture.lecture_id, "title": run["dataset"]["title"],
         "run_id": lecture.run_id, "owner": lecture.owner, "dataset_version": run["dataset"]["version"],
         "run_status": run["status"], "settings": run["settings"] if data["human_confirmed"] else None,
+        "응답시간 해석": data["timing_limitation"],
         "code_revision": run["settings"].get("code_revision") if data["human_confirmed"] else None,
         "environment": {key: run["settings"].get(key) for key in ("os", "cpu", "hardware", "python")}
         if data["human_confirmed"] else None,
@@ -88,7 +93,8 @@ def _lecture_sheets(lecture, data):
         "08_Frames_Storage": sheet("frames_storage"), "09_Errors_Retries": sheet("stability_rows", "attempts", "error_events"),
         "10_Summary": sheet("lectures") + [r for r in tables["reliability"] if r["group"] == "lecture"
                                            and r["identity"] == lecture.lecture_id],
-        "11_Hovie_Additional": [r for r in rows if r["scope"] == "additional"] + sheet(
+        ("11_Hovie_Note_Ready" if data.get("hovie_condition") == NOTE_READY else "11_Hovie_Additional"):
+        [r for r in rows if r["scope"] == "additional"] + sheet(
             "hovie_deltas", "hovie_missing", "hovie_latest_latency", "hovie_latest_latency_rows"),
     }
 
@@ -105,7 +111,8 @@ def _full_sheets(data):
         "08_Latency": sheet("latency"), "09_Tokens_Cost": sheet("tokens_cost", "token_savings"),
         "10_Frames_Storage": sheet("frame_summary", "frames_storage"), "11_Reliability": sheet("reliability"),
         "12_Claude_Validation": sheet("claude_validation", "claude_ranking", "claude_coverage"),
-        "13_Hovie_Additional": sheet("hovie_additional", "hovie_deltas", "hovie_missing", "hovie_latest_latency"),
+        ("13_Hovie_Note_Ready" if data.get("hovie_condition") == NOTE_READY else "13_Hovie_Additional"):
+        sheet("hovie_additional", "hovie_deltas", "hovie_missing", "hovie_latest_latency"),
         "14_Statistics": sheet("statistics"), "15_Objectives": sheet("objectives"),
         "16_Errors_Retries": sheet("stability", "attempts", "error_events"),
         "17_Raw_Results": sheet("raw_results"), "18_Consensus_Log": sheet("consensus_log"),
@@ -121,6 +128,8 @@ def _fmt(value):
 def summary(data):
     t = data["tables"]
     p = data["progress"]["totals"]
+    modern = data.get("hovie_condition") == NOTE_READY
+    old_gaps = "" if modern else f"Hovie 추가 미등록 {p.get('hovie_missing', 0)}건, "
     lines = ["# CLUE 최종 평가 요약", "", f"**{banner(data)}**", "",
              f"강의 {p.get('lectures', 0)}/4개, 등록 문항 {p.get('questions', 0)}/60개, "
              f"기본 답변 {p.get('base_answers', 0)}/360개, 인간 채점 {p.get('human_base', 0)}/720건, "
@@ -129,7 +138,7 @@ def summary(data):
              "## 분석 설정", "", f"- 필터 {data['settings']['filters']}",
              f"- 부트스트랩 시드 {data['settings']['bootstrap_seed']}, 반복 {data['settings']['bootstrap_repetitions']:,}회.",
              "", "## 데이터 검증", "",
-             f"- 남은 합의 {p.get('pending_consensus', 0)}건, Hovie 추가 미등록 {p.get('hovie_missing', 0)}건, "
+             f"- 남은 합의 {p.get('pending_consensus', 0)}건, {old_gaps}"
              f"Claude 평가 불가 {p.get('claude_unscorable', 0)}건, 채점 오류 {p.get('claude_error', 0)}건.",
              *("- " + issue.replace("\n", " ") for issue in data["progress"]["issues"])]
     if data["human_confirmed"]:
@@ -153,18 +162,21 @@ def summary(data):
                   *(f"- {r['condition']} · {r['metric']} {_fmt(r['estimate'])} "
                     f"[{_fmt(r['low95'])}, {_fmt(r['high95'])}] (n={r['n']})"
                     for r in t["statistics"] if r["condition"].startswith("full"))]
-        lines += ["", "## 최신 맥락 추가 실험", "",
-                  f"세 조건의 공통 문항 {len(t['hovie_deltas'])}개. 5초와 30초는 실험에서 정한 시간 조건입니다.", "",
+        title = "최신 맥락 문항" if modern else "최신 맥락 추가 실험"
+        description = (f"Full과 Hovie 양쪽에 점수가 있는 문항 {len(t['hovie_deltas'])}개." if modern
+                       else f"세 조건의 공통 문항 {len(t['hovie_deltas'])}개. 5초와 30초는 이전 실험의 시간 조건입니다.")
+        lines += ["", f"## {title}", "", description, "",
                   *(f"- {LABELS[r['condition']]} · 완전 정답률 {_fmt(r['exact_pct'])}% (n={r['qa_n']}) · "
                     f"품질 {_fmt(r['normalized_quality_pct'])}% (n={r['valid_questions']})" for r in t["hovie_additional"]),
                   *(f"- {LABELS[r['condition']]} · {r['metric']} 중앙값 {_fmt(r['median'])} s "
                     f"(n={r['count']}) · {r['measurement_basis']}" for r in t["hovie_latest_latency"]
-                    if "lecture_id" not in r and (r["metric"] != "question_wait_s" or r["condition"] != "full")),
+                    if "lecture_id" not in r and r["count"]),
                   "", "## 시스템 효율성과 목표", "",
                   *(f"- {LABELS[r['condition']]} · {r['metric']} 중앙값 {_fmt(r['median'])} s, P95 {_fmt(r['p95'])} s "
                     f"(n={r['count']}) · {r['measurement_basis']}" for r in t["latency"]
-                    if "lecture_id" not in r and "sample_kind" not in r
-                    and r["metric"] in ("first_response_s", "total_response_s")),
+                    if "lecture_id" not in r and "sample_kind" not in r and "question_flow" not in r
+                    and r["metric"] in (("evaluation_submit_to_first_s", "evaluation_submit_to_done_s") if modern
+                                        else ("first_response_s", "total_response_s"))),
                   *(f"- {r['metric']} · Full−Baseline 합계 차이 {_fmt(r['full_minus_baseline_sum'])} · "
                     f"절감률 {_fmt(r['savings_pct'])}% (대응 n={r['n']})" for r in t["token_savings"]),
                   *(f"- {LABELS[r['condition']]} · {r['metric']} 스냅샷 평균 {_fmt(r['mean'])} (n={r['count']})"

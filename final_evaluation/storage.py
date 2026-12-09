@@ -9,6 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from .dataset import Dataset, QIDS, TYPES, dumps
+from .hovie import COMPARISON_BASIS, NOTE_READY, measured, preview_recorder
 
 DB_NAME = "final_evaluation.db"
 CONDITIONS = ("full", "recent_window", "a", "b", "c")
@@ -168,7 +169,10 @@ class RunStore:
             return db.execute("SELECT COUNT(*) FROM conditions WHERE question_id=? AND status='saved'", (qid,)).fetchone()[0]
 
     def save_hovie(self, qid: str, variant: str, answer: str, first_s: float | None, total_s: float | None,
-                   wait_s: float, notes: str, failed: bool) -> None:
+                   wait_s: float | None, notes: str, failed: bool) -> None:
+        if variant == NOTE_READY:
+            self._save_manual_hovie(qid, answer, first_s, total_s, wait_s, notes, failed)
+            return
         with connection(self.path) as db:
             dataset = Dataset.from_payload(json.loads(db.execute("SELECT dataset FROM run").fetchone()[0]))
             if qid not in QIDS or variant not in ("base_5s", "additional_30s"):
@@ -194,6 +198,58 @@ class RunStore:
                 INSERT INTO hovie VALUES (?, ?, ?, ?)
                 ON CONFLICT (question_id, variant) DO UPDATE SET record=excluded.record
             """, (qid, variant, uuid4().hex, dumps(record)))
+
+    @staticmethod
+    def _hovie_note_ready_records(db):
+        return {row["question_id"]: json.loads(row["record"]) for row in
+                db.execute("SELECT question_id, record FROM hovie WHERE variant=?", (NOTE_READY,))}
+
+    def _save_manual_hovie(self, qid, answer, first_s, total_s, wait_s, notes, failed) -> None:
+        if qid not in QIDS:
+            raise ValueError("문항 ID를 확인하세요.")
+        if (type(failed) is not bool or not failed and not answer.strip()
+                or first_s is not None and total_s is not None and first_s > total_s):
+            raise ValueError("답변과 첫 응답·전체 응답시간을 확인하세요.")
+        for duration in (first_s, total_s, wait_s):
+            measured(duration)
+        with connection(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            dataset = Dataset.from_payload(json.loads(db.execute("SELECT dataset FROM run").fetchone()[0]))
+            question = dataset.questions[QIDS.index(qid)]
+            previous = self._hovie_note_ready_records(db).get(qid)
+            if previous and not previous.get("failed"):
+                raise ValueError("저장 완료 답변이 있습니다.")
+            record = {
+                "question": question.question, "question_type": question.question_type,
+                "reference_time": question.reference_time, "trigger_condition": question.trigger_condition,
+                "answer": answer, "first_response_s": first_s, "total_response_s": total_s,
+                "question_wait_s": wait_s, "target_wait_s": None, "notes": notes, "failed": failed,
+                "usage": None, "api_cost_usd": None, "api_calls": None, "control_limitation": COMPARISON_BASIS,
+                "is_followup": question.follow_up, "measurement_method": "manual", "recorded_at": utc_now(),
+            }
+            if previous:
+                record["prior_records"] = [*previous.get("prior_records", ()),
+                                           {key: value for key, value in previous.items() if key != "prior_records"}]
+            self._write_note_ready(db, qid, record)
+
+    @staticmethod
+    def _write_note_ready(db, qid, record):
+        db.execute("""
+            INSERT INTO hovie VALUES (?, ?, ?, ?)
+            ON CONFLICT (question_id, variant) DO UPDATE SET record=excluded.record
+        """, (qid, NOTE_READY, uuid4().hex, dumps(record)))
+
+    def import_hovie_recorder(self, payload, *, preview=False):
+        with connection(self.path, read_only=preview) as db:
+            db.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+            dataset = Dataset.from_payload(json.loads(db.execute("SELECT dataset FROM run").fetchone()[0]))
+            plan = preview_recorder(dataset, payload, self._hovie_note_ready_records(db))
+            if not preview:
+                if plan.errors:
+                    raise ValueError(plan.text())
+                for qid, record in plan.records.items():
+                    self._write_note_ready(db, qid, {**record, "recorded_at": utc_now()})
+            return plan
 
 
 def read_run(folder: Path) -> dict:

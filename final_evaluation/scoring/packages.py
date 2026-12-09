@@ -15,6 +15,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zlib import crc32, error as ZlibError
 
 from ..dataset import Dataset, QIDS, RUBRICS, TYPES, Question, dumps
+from ..hovie import HOVIE_CONDITIONS, LEGACY_VARIANTS, NOTE_READY, hovie_variants
 from ..storage import CONDITIONS, LABELS, connection, read_run
 
 TEAM = MappingProxyType({
@@ -135,17 +136,20 @@ class BlindPackage:
 
 
 def missing_hovie_additional(run: dict) -> tuple[str, ...]:
+    if hovie_variants(run) != LEGACY_VARIANTS:
+        return ()
     recorded = {row["question_id"] for row in run["hovie"] if row["variant"] == "additional_30s"}
     return tuple(q["question_id"] for q in run["dataset"]["questions"]
                  if q["question_type"] == TYPES[-1] and q["question_id"] not in recorded)
 
 
-def official_answers(run: dict, dataset: Dataset):
+def official_answers(run: dict, dataset: Dataset, *, require_note_ready=False):
     by_question = {qid: [] for qid in QIDS}
     issues, seen = [], set()
     saved_questions = {row["question_id"]: row for row in run["questions"]}
     conditions = {(row["question_id"], row["condition_id"]): row for row in run["conditions"]}
     hovie = {(row["question_id"], row["variant"]): row for row in run["hovie"]}
+    variants = (NOTE_READY,) if require_note_ready else hovie_variants(run)
 
     def append(qid, row, answer, label, valid):
         answer_id = row.get("answer_id")
@@ -173,7 +177,7 @@ def official_answers(run: dict, dataset: Dataset):
                    and result.get("answer_id") == row.get("answer_id")
                    and result.get("condition_id") == condition
                    and isinstance(answer, str) and bool(answer.strip()))
-        for variant in ("base_5s", "additional_30s"):
+        for variant in variants:
             row = hovie.get((qid, variant))
             if row is None and variant == "additional_30s":
                 continue
@@ -183,13 +187,14 @@ def official_answers(run: dict, dataset: Dataset):
             valid = (record.get("question") == question.question and record.get("question_type") == question.question_type
                      and type(record.get("failed")) is bool and isinstance(answer, str)
                      and (record["failed"] or bool(answer.strip()))
-                     and (variant == "base_5s" or question.question_type == TYPES[-1]))
-            append(qid, row, answer, "Hovie 5초" if variant == "base_5s" else "Hovie 30초", valid)
+                     and (variant != "additional_30s" or question.question_type == TYPES[-1]))
+            label = {NOTE_READY: "Hovie 노트 갱신", "base_5s": "Hovie 5초", "additional_30s": "Hovie 30초"}[variant]
+            append(qid, row, answer, label, valid)
     if set(saved_questions) - set(QIDS) or len(saved_questions) != len(run["questions"]):
         issues.append("등록되지 않은 문항 또는 중복 문항이 있습니다.")
     if any(qid not in by_question or condition not in CONDITIONS for qid, condition in conditions):
         issues.append("등록되지 않은 내부 조건 또는 문항이 있습니다.")
-    if any(qid not in by_question or variant not in {"base_5s", "additional_30s"} for qid, variant in hovie):
+    if any(qid not in by_question or variant not in HOVIE_CONDITIONS for qid, variant in hovie):
         issues.append("등록되지 않은 Hovie 변형 또는 문항이 있습니다.")
     if len(conditions) != len(run["conditions"]) or len(hovie) != len(run["hovie"]):
         issues.append("같은 문항과 조건의 답변이 중복되었습니다.")
@@ -208,11 +213,11 @@ def _question_payload(question: Question) -> dict:
     return payload
 
 
-def build_blind(run: dict, owner: str, evidence: dict[str, Evidence] | None = None) -> BlindPackage:
+def build_blind(run: dict, owner: str, evidence: dict[str, Evidence] | None = None, *, require_note_ready=False) -> BlindPackage:
     dataset = Dataset.from_payload(run["dataset"])
     if owner not in TEAM or dataset.version is None or not uuid4_hex(run["run_id"]):
         raise ValueError("강의 담당자, 실행 ID와 확정 데이터셋을 확인하세요.")
-    answers = official_answers(run, dataset)
+    answers = official_answers(run, dataset, require_note_ready=require_note_ready)
     questions, assets = [], {}
     for question in dataset.questions:
         qid = question.question_id
@@ -380,7 +385,8 @@ def _original_answer_map(run: dict) -> list[dict]:
     return answers
 
 
-def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, Evidence] | None = None) -> None:
+def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, Evidence] | None = None,
+                   *, require_note_ready=False) -> None:
     from session_analyzer.reader import read_session
 
     if owner not in TEAM:
@@ -400,7 +406,7 @@ def write_original(target: Path, folder: Path, owner: str, evidence: dict[str, E
     check_secret_text(run)
     check_secret_text(collection)
     try:
-        blind = build_blind(run, owner, evidence)
+        blind = build_blind(run, owner, evidence, require_note_ready=require_note_ready)
     except ValueError:
         blind = None  # incomplete source runs are valid backups
     answer_map = _original_answer_map(run)

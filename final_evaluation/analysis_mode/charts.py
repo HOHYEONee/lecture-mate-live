@@ -9,9 +9,11 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiAppli
 from PySide6.QtSvg import QSvgGenerator
 
 from ..dataset import TYPES
-from .metrics import EXPERIMENT1, EXPERIMENT2, LABELS
+from ..hovie import NOTE_READY
+from .metrics import EXPERIMENT1, LABELS
 
-COLORS = {"full": "#214d73", "recent_window": "#b56631", "hovie_5s": "#247d70", "hovie_30s": "#7c5490",
+COLORS = {"full": "#214d73", "recent_window": "#b56631", NOTE_READY: "#247d70",
+          "hovie_5s": "#247d70", "hovie_30s": "#7c5490",
           "a": "#6e7788", "b": "#4c82b3", "c": "#987a32", "complete": "#214d73", "partial": "#518e9e",
           "wrong": "#bd7750", "win": "#214d73", "tie": "#83909e", "loss": "#b56631",
           "human": "#214d73", "claude": "#7c5490"}
@@ -55,8 +57,10 @@ def catalogue(data, language="ko"):
     if not data["human_confirmed"]:
         return charts
 
+    modern = data.get("hovie_condition") == NOTE_READY
     for name, conditions, stem in (("experiment1", EXPERIMENT1, "Effectiveness of Multimodal Context Utilization"),
-                                    ("experiment2", EXPERIMENT2, "Comparative Performance Evaluation")):
+                                    ("experiment2", tuple(r["condition"] for r in tables["experiment2"]),
+                                     "Comparative Performance Evaluation")):
         ko = "멀티모달 맥락 활용 효과" if name == "experiment1" else "시스템 비교"
         quality = {r["condition"]: r for r in tables[name]}
         add(f"{name}/exact-accuracy", f"{ko} · 완전 정답률", f"{stem} · Exact accuracy", "%",
@@ -80,26 +84,29 @@ def catalogue(data, language="ko"):
         add(f"realtime/latest-{stem}", f"최신 맥락 공통 문항 · {title[0]}", f"Matched current context · {title[1]}", "%",
             (row(LABELS[r["condition"]], r["condition"], r[metric], r[QUALITY_SAMPLE[metric]])
              for r in tables["hovie_additional"]), pct=True)
-    add("realtime/hovie-score-change", "문항별 Hovie 30초−5초 점수 변화", "Paired Hovie 30 s minus 5 s", choose("점", "Score"),
-        (row(f"{r['lecture_id']}/{r['question_id']}", "hovie_30s", r["hovie_30_minus_5"], 1)
-         for r in tables["hovie_deltas"]))
+    if not modern:
+        add("realtime/hovie-score-change", "문항별 Hovie 30초−5초 점수 변화", "Paired Hovie 30 s minus 5 s", choose("점", "Score"),
+            (row(f"{r['lecture_id']}/{r['question_id']}", "hovie_30s", r["hovie_30_minus_5"], 1)
+             for r in tables["hovie_deltas"]))
     latest_timing = [r for r in tables["hovie_latest_latency"] if "lecture_id" not in r]
+    first = "evaluation_submit_to_first_s" if modern else "first_response_s"
+    done = "evaluation_submit_to_done_s" if modern else "total_response_s"
+    wait = "pre_question_wait_sec" if modern else "question_wait_s"
+    common_basis = choose("두 시스템의 질문 전송부터 첫 답변 또는 완료까지", "From question submission to first text or completion")
+    old_basis = choose("Full은 조건 시작 기준 · 이전 Hovie는 질문 후 수동 계측", "Full: condition start · legacy Hovie: timed after submission")
     for metric, slug, ko, en, basis in (
-            ("first_response_s", "first-response", "첫 응답", "first response",
-             choose("Full은 실제 조건 시작 기준 · Hovie는 질문 후 수동 계측", "Full: condition start · Hovie: timed after submission")),
-            ("total_response_s", "completion", "완료", "completion",
-             choose("Full은 실제 조건 시작 기준 · Hovie는 질문 후 수동 계측", "Full: condition start · Hovie: timed after submission")),
-            ("question_wait_s", "question-wait", "질문 전 대기", "wait before submission",
+            (first, "first-response", "첫 응답", "first response", common_basis if modern else old_basis),
+            (done, "completion", "완료", "completion", common_basis if modern else old_basis),
+            (wait, "question-wait", "질문 전 대기", "wait before submission",
              choose("Hovie가 질문을 보내기 전에 기록한 대기", "Recorded Hovie wait before submitting the question"))):
         add(f"realtime/latest-{slug}", f"최신 맥락 · {ko} 중앙값", f"Current context · median {en}", "s",
             (row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]) for r in latest_timing
-             if r["metric"] == metric and (metric != "question_wait_s" or r["condition"] != "full")), basis=basis)
+             if r["metric"] == metric and (metric != wait or r["condition"] != "full")), basis=basis)
     overall = [r for r in tables["latency"] if r["condition"] != "hovie_30s"
-               and "lecture_id" not in r and "sample_kind" not in r]
-    base_basis = choose("기본 평가 · 내부 조건 시작 / Hovie 질문 후 수동 계측",
-                        "Base evaluation · internal condition start / Hovie timed after submission")
-    for metric, scope, title in (("first_response_s", "first-response", ("첫 응답", "First response")),
-                                 ("total_response_s", "completion", ("응답 완료", "Completion"))):
+               and "lecture_id" not in r and "sample_kind" not in r and "question_flow" not in r]
+    base_basis = common_basis if modern else old_basis
+    for metric, scope, title in ((first, "first-response", ("첫 응답", "First response")),
+                                 (done, "completion", ("응답 완료", "Completion"))):
         timing = [r for r in overall if r["metric"] == metric]
         add(f"efficiency/{scope}-median", f"{title[0]} · 중앙값", f"{title[1]} · Median", "s",
             (row(LABELS[r["condition"]], r["condition"], r["median"], r["count"]) for r in timing), basis=base_basis)
@@ -109,6 +116,24 @@ def catalogue(data, language="ko"):
         add(f"efficiency/{scope}-mean-p95", f"{title[0]} · 평균 및 P95", f"{title[1]} · Mean and P95", "s",
             (row(LABELS[r["condition"]], f"{r['condition']}:{column}", r[column], r["count"])
              for r in timing for column in ("mean", "p95")), basis=base_basis)
+    if modern:
+        hovie_labels = (
+            ("note_wait_sec", "노트 갱신 대기", "Note refresh wait"),
+            ("note_generation_sec", "노트 작성", "Note generation"),
+            ("pre_question_wait_sec", "질문 전 실제 대기", "Wait before submission"),
+            ("ui_operation_sec", "UI 조작", "UI operation"),
+            ("end_to_end_first_sec", "사용자 체감 첫 응답", "User-perceived first response"),
+            ("end_to_end_complete_sec", "사용자 체감 전체 응답", "User-perceived completion"),
+            ("system_first_response_sec", "시스템 중심 첫 응답", "System first response"),
+            ("system_complete_response_sec", "시스템 중심 전체 응답", "System completion"),
+        )
+        labels = {key: choose(ko, en) for key, ko, en in hovie_labels}
+        flows = {"standalone": choose("일반 문항", "Standalone"), "follow_up": choose("연속 질문", "Follow-up")}
+        for flow, title in flows.items():
+            add(f"realtime/hovie-{flow}", f"Hovie · {title} 중앙값", f"Hovie · {title} medians", "s",
+                (row(labels[r["metric"]], NOTE_READY, r["median"], r["count"]) for r in tables["latency"]
+                 if r.get("question_flow") == flow and r["metric"] in labels and r["count"]),
+                basis=choose("노트 갱신 대기는 맥락 준비의 대리 지표", "Note refresh wait approximates context readiness"))
     add("efficiency/context-preparation", "Full / Baseline 맥락 처리 평균", "Full / Baseline mean context processing", "s",
         (row(LABELS[r["condition"]], r["condition"], r["mean"], r["count"]) for r in overall
          if r["metric"] == "context_s" and r["condition"] in ("full", "recent_window")))

@@ -325,7 +325,7 @@ class AnalysisWindow(QWidget):
                 ("Claude 유효", "claude_valid", 360))
         counts = progress["totals"]
         self.counts.setText("  |  ".join(f"{label} {counts.get(key, 0)}/{total}" for label, key, total in keys)
-                            + f"\n합의 대기 {counts['pending_consensus']} · Hovie 추가 미등록 {counts.get('hovie_missing', 0)}"
+                            + f"\n합의 대기 {counts['pending_consensus']}"
                             + f" · Claude 평가 불가 {counts.get('claude_unscorable', 0)}"
                             + f" · Claude 오류 {counts.get('claude_error', 0)}")
         self.issues.setPlainText("\n".join(progress["issues"]))
@@ -436,7 +436,7 @@ class AnalysisWindow(QWidget):
         tables = self.data["tables"]
         full = next((r for r in tables.get("quality", []) if r["condition"] == "full"), {})
         full_stats = {r["metric"]: r for r in tables.get("latency", []) if r["condition"] == "full"
-                      and "lecture_id" not in r and "sample_kind" not in r}
+                      and "lecture_id" not in r and "sample_kind" not in r and "question_flow" not in r}
         dashboard = [{"metric": label, "value": full.get(key), "n": full.get(n)} for label, key, n in (
             ("Full 완전 정답률 (%)", "exact_pct", "qa_n"), ("Full 유사 문제 품질 (%)", "generated_quality_pct", "generated_n"),
             ("Full 통합 품질 (%)", "normalized_quality_pct", "valid_questions"))]
@@ -444,7 +444,7 @@ class AnalysisWindow(QWidget):
                          for metric, key in (("Full 첫 응답 중앙값 (s)", "first_response_s"),
                                              ("Full 완료 중앙값 (s)", "total_response_s")))
         dashboard.extend({"metric": f"Full vs {LABELS[r['right']]} (%p)", "value": r["accuracy_difference_pp"], "n": r["qa_n"]}
-                         for r in tables.get("paired_comparison", []) if r["right"] in ("hovie_5s", "recent_window"))
+                         for r in tables.get("paired_comparison", []) if r["right"] in (self.data["hovie_condition"], "recent_window"))
         for key, scope, label in (("reliability", "overall", "인간 최초 채점 일치율 (%)"),
                                    ("claude_validation", "combined", "인간 합의–Claude 일치율 (%)")):
             r = next((x for x in tables.get(key, []) if x["group"] == scope and x["component"] == "score"
@@ -465,7 +465,7 @@ class AnalysisWindow(QWidget):
             name = selector.currentText()
             rows = self.data["tables"].get(name, [])
             if name == "paired_comparison" and workspace in ("실험 1", "실험 2"):
-                options = ("a", "b", "c") if workspace == "실험 1" else ("recent_window", "hovie_5s")
+                options = ("a", "b", "c") if workspace == "실험 1" else ("recent_window", self.data["hovie_condition"])
                 rows = [r for r in rows if r["right"] in options]
             table.set_rows(rows)
 

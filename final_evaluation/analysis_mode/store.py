@@ -10,6 +10,7 @@ from zipfile import BadZipFile
 from zlib import error as ZlibError
 
 from ..dataset import TYPES, dumps
+from ..hovie import LEGACY_VARIANTS, hovie_variants
 from ..scoring.packages import ORIGINAL, TEAM, digest
 from ..scoring.store import components, scoring_rubric, valid_score
 from ..storage import connection, utc_now
@@ -127,13 +128,15 @@ class RunReview:
         rows = []
         for lecture in self.lectures.values():
             original = lecture.original
-            base = [r for r in original["answer_map"] if r.get("variant") != "additional_30s"]
+            variants = hovie_variants(original["run"])
+            base = [r for r in original["answer_map"] if r.get("variant") in (None, variants[0])]
             base_ids = {r["answer_id"] for r in base}
             dataset_qs = original["run"]["dataset"]["questions"]
             registered = {r["question_id"] for r in original["run"]["questions"]}
-            extra_qs = {r["question_id"] for r in original["answer_map"] if r.get("variant") == "additional_30s"}
+            legacy = variants == LEGACY_VARIANTS
+            extra_qs = {r["question_id"] for r in original["answer_map"] if legacy and r.get("variant") == "additional_30s"}
             missing = sorted(q["question_id"] for q in dataset_qs
-                             if q["question_type"] == TYPES[-1] and q["question_id"] not in extra_qs)
+                             if legacy and q["question_type"] == TYPES[-1] and q["question_id"] not in extra_qs)
             scored = Counter(r["status"] for aid, r in lecture.claude_rows.items() if aid in base_ids)
             assessed = {aid: r for aid, r in lecture.claude_rows.items() if aid in base_ids}
             eligible = int(bool(original["blind"]) and lecture.lecture_id not in self.execution.ineligible_lectures)
@@ -150,7 +153,8 @@ class RunReview:
                 "claude_error": scored["technical_error"], "claude_not_received": 90 - len(assessed),
                 "claude_evidence_missing": sum(bool(r["missing_evidence"]) for r in assessed.values()),
                 "hovie_additional": len(extra_qs), "hovie_missing": len(missing),
-                "confirmed_generation_failures": sum(r["generation_failed"] is True for r in original["answer_map"]),
+                "confirmed_generation_failures": sum(r["generation_failed"] is True for r in original["answer_map"]
+                                                     if r.get("variant") is None or r["variant"] in variants),
             }
             totals.update(counts)
             rows.append({"lecture_id": lecture.lecture_id, "run_id": lecture.run_id, "owner_id": lecture.owner,
@@ -389,6 +393,8 @@ class AnalysisStore:
         if len(configurations) > 1:
             issues.append("Claude 모델·설정 또는 표준 프롬프트가 실행마다 다릅니다. 교차 검증은 탐색적 결과입니다.")
         execution = audit_execution(lectures, synthetic=self.synthetic)
+        if len({hovie_variants(lecture.original["run"]) for lecture in lectures.values() if lecture.original["blind"]}) > 1:
+            human_issues.append("이전 Hovie 시간 조건과 노트 갱신 조건을 같은 평가 결과로 확정할 수 없습니다.")
         human_issues.extend(execution.issues)
         for row in sources:
             row["active"] = chosen.get(row["slot"]) == row["sha"]

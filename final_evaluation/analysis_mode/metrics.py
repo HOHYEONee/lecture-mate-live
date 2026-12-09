@@ -9,6 +9,7 @@ from statistics import mean, stdev
 from session_analyzer.analysis import stats
 
 from ..dataset import QIDS, TYPES
+from ..hovie import COMPARISON_BASIS, HOVIE_CONDITIONS, LEGACY_VARIANTS, NOTE_READY, hovie_variants
 from ..scoring.store import SUBSCORES, components, scoring_rubric
 from ..storage import CONDITIONS
 from .execution_settings import TIMING_LIMITATION
@@ -16,12 +17,9 @@ from .inputs import score_vector
 from .resources import performance
 
 EXPERIMENT1 = ("a", "b", "c", "full")
-EXPERIMENT2 = ("recent_window", "hovie_5s", "full")
-BASE = (*CONDITIONS, "hovie_5s")
-LATEST = ("full", "hovie_5s", "hovie_30s")
 SEED, REPEATS = 75_281, 10_000
 LABELS = {"a": "A", "b": "B", "c": "C", "full": "Full (D)", "recent_window": "Baseline",
-          "hovie_5s": "Hovie 5 s", "hovie_30s": "Hovie 30 s"}
+          NOTE_READY: "Hovie · Note ready", "hovie_5s": "Hovie 5 s", "hovie_30s": "Hovie 30 s"}
 
 
 def percentile(ordered, p):
@@ -76,7 +74,7 @@ def agreement(pairs, *, pool=True):
 
 
 def condition_of(row):
-    return {"base_5s": "hovie_5s", "additional_30s": "hovie_30s"}.get(row.get("variant"), row["condition_id"])
+    return HOVIE_CONDITIONS.get(row.get("variant"), row["condition_id"])
 
 
 def score_02(vector):
@@ -130,8 +128,11 @@ def paired(rows, timing, left, right, key):
     pa, pb = (rate(sum(pair[i] == 2 for pair in general), len(general)) for i in range(2))
     timing_pairs = matched(timing, (left, right), None)
     times = {}
-    for metric in ("first_response_s", "total_response_s"):
-        diffs = [a[metric] - b[metric] for a, b in timing_pairs if a[metric] is not None and b[metric] is not None]
+    for metric, common in (("first_response_s", "evaluation_submit_to_first_s"),
+                           ("total_response_s", "evaluation_submit_to_done_s")):
+        measured = common if right == NOTE_READY else metric
+        diffs = [a[measured] - b[measured] for a, b in timing_pairs
+                 if a.get(measured) is not None and b.get(measured) is not None]
         times[f"{metric}_pairs"] = len(diffs)
         times[f"{metric}_difference"] = average(diffs)
     return {"left": left, "right": right, "n": len(pairs), "qa_n": len(general),
@@ -140,7 +141,8 @@ def paired(rows, timing, left, right, key):
             "mean_score_difference": average(differences), "quality_difference_pp": rate(sum(differences), 2 * len(pairs)),
             "wins": sum(d > 0 for d in differences), "ties": differences.count(0),
             "losses": sum(d < 0 for d in differences),
-            "timing_basis": "실제 조건 시작 / Hovie 요청 후 수동 계측, 두 관측값이 있는 문항", **times}
+            "timing_basis": ("두 시스템의 질문 전송부터 첫 본문·응답 완료까지, 두 관측값이 있는 문항"
+                             if right == NOTE_READY else "실제 조건 시작 / 이전 Hovie 요청 후 계측"), **times}
 
 
 def bootstrap(samples, repetitions=REPEATS, seed=SEED):
@@ -220,6 +222,8 @@ def raw_rows(review):
         orig, run = lecture.original, lecture.original["run"]
         if not orig["blind"]:
             continue
+        variants = hovie_variants(run)
+        base = (*CONDITIONS, HOVIE_CONDITIONS[variants[0]])
         q_lookup = {q["question_id"]: q for q in lecture.questions}
         mapping = {(r["question_id"], condition_of(r)): r for r in orig["answer_map"]}
         run_fields = {"lecture_id": lecture.lecture_id, "run_id": lecture.run_id,
@@ -231,7 +235,7 @@ def raw_rows(review):
             qmeta = {**run_fields, **{k: v for k, v in q.items() if k != "answers"}, "rubric": scoring_rubric(q)}
             questions.append(qmeta)
             answers = {a["answer_id"]: a["answer"] for a in q["answers"]}
-            conditions = (*BASE, "hovie_30s") if q["question_type"] == TYPES[-1] else BASE
+            conditions = (*base, "hovie_30s") if variants == LEGACY_VARIANTS and q["question_type"] == TYPES[-1] else base
             for cond in conditions:
                 mapped = mapping.get((qid, cond), {})
                 aid = mapped.get("answer_id")
@@ -276,7 +280,7 @@ def raw_rows(review):
     return rows, questions, decisions
 
 
-def claude_analysis(rows):
+def claude_analysis(rows, base):
     groups, outliers, coverage = defaultdict(list), [], Counter()
     for r in rows:
         vote = r["claude_vote"]
@@ -298,10 +302,10 @@ def claude_analysis(rows):
                     groups[name, group, identity, r["scope"], component, pool].append(pair)
         if r["consensus"] and r["consensus"] != vote:
             outliers.append({**r, "human_minus_claude": score_02(r["consensus"]) - score_02(vote)})
-    matched_base = [group for group in matched(rows, BASE, "system_score")
+    matched_base = [group for group in matched(rows, base, "system_score")
                     if all(r["claude_vote"] is not None for r in group)]
     ranking = []
-    for condition in BASE:
+    for condition in base:
         subset = [r for group in matched_base for r in group if r["condition"] == condition]
         for rater, field in (("human", "system_score"), ("claude", "claude_system_score")):
             ranking.append({"condition": condition, "rater": rater, **quality(subset, field)})
@@ -338,9 +342,17 @@ def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED):
         "question_counts": [{"question_type": q, "actual": types[q], "target": 10} for q in TYPES],
         "reliability": reliability(review, filters if confirmed else Filters()), "incomplete_runs": incomplete_runs(review),
     }
+    protocols = {hovie_variants(lecture.original["run"]) for lecture in review.lectures.values()
+                 if lecture.original["blind"]}
+    legacy = protocols == {LEGACY_VARIANTS}
+    hovie = "hovie_5s" if legacy else NOTE_READY
+    base = (*CONDITIONS, hovie)
+    experiment2 = ("recent_window", hovie, "full")
+    latest_conditions = ("full", hovie, "hovie_30s") if legacy else ("full", hovie)
     result = {"status": progress["stage"], "synthetic": review.synthetic, "human_confirmed": confirmed,
               "analysis_final": confirmed and review.version["final_at"] is not None, "progress": progress, "tables": tables,
-              "timing_limitation": TIMING_LIMITATION,
+              "timing_limitation": TIMING_LIMITATION if legacy else TIMING_LIMITATION + " " + COMPARISON_BASIS,
+              "hovie_condition": hovie,
               "settings": {"filters": filters.values(), "bootstrap_repetitions": repetitions, "bootstrap_seed": seed,
                            "bootstrap_method": "question pairs stratified by lecture; percentile (linear)"}}
     if not confirmed:
@@ -351,18 +363,18 @@ def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED):
     scope = [r for r in rows if r["scope"] == "base"]
     vector = "system_vector" if filters.rater == "human" else "claude_system_vector"
     score = "system_score" if filters.rater == "human" else "claude_system_score"
-    perf = performance(review, rows, distribution, matched, latest_conditions=LATEST)
+    perf = performance(review, rows, distribution, matched, latest_conditions=latest_conditions)
     timing = perf["latency_rows"]
     tables.update(perf)
-    tables.update(claude_analysis(rows))
+    tables.update(claude_analysis(rows, base))
     tables["questions"] = [q for q in qs if key_of(q) in keys]
     tables["raw_results"] = rows
     answers = {(key_of(r), r["answer_id"]) for r in rows}
     tables["consensus_log"] = [d for d in decisions if (key_of(d), d["answer_id"]) in answers]
-    tables["quality"] = [{"condition": c, **quality([r for r in scope if r["condition"] == c], score)} for c in BASE]
+    tables["quality"] = [{"condition": c, **quality([r for r in scope if r["condition"] == c], score)} for c in base]
     by_condition = {r["condition"]: r for r in tables["quality"]}
     tables["experiment1"] = [by_condition[c] for c in EXPERIMENT1]
-    tables["experiment2"] = [by_condition[c] for c in EXPERIMENT2]
+    tables["experiment2"] = [by_condition[c] for c in experiment2]
     quality_groups = defaultdict(list)
     for r in scope:
         quality_groups["lecture", r["lecture_id"], r["condition"]].append(r)
@@ -371,29 +383,32 @@ def analyze(review, filters=Filters(), *, repetitions=0, seed=SEED):
         tables[name] = [{("lecture_id" if kind == "lecture" else "question_type"): group,
                          "condition": cond, **quality(members, score)} for (typ, group, cond), members
                         in sorted(quality_groups.items()) if typ == kind]
-    tables["problem_generation"] = [{"condition": c, **item} for c in BASE
+    tables["problem_generation"] = [{"condition": c, **item} for c in base
                                    for item in generated([r for r in scope if r["condition"] == c], vector)]
-    tables["paired_comparison"] = [paired(scope, timing, "full", other, score) for other in BASE if other != "full"]
-    latest = [r for r in rows if r["question_type"] == TYPES[-1] and r["condition"] in LATEST]
-    latest_pairs = matched(latest, LATEST, score)
+    tables["paired_comparison"] = [paired(scope, timing, "full", other, score) for other in base if other != "full"]
+    latest = [r for r in rows if r["question_type"] == TYPES[-1] and r["condition"] in latest_conditions]
+    latest_pairs = matched(latest, latest_conditions, score)
     tables["hovie_additional"] = [{"condition": c, **quality([p[i] for p in latest_pairs], score)}
-                                 for i, c in enumerate(LATEST)]
+                                 for i, c in enumerate(latest_conditions)]
     tables["hovie_deltas"] = [{"lecture_id": f["lecture_id"], "run_id": f["run_id"], "question_id": f["question_id"],
                              "full": f[score], "hovie_5s": h5[score], "hovie_30s": h30[score],
                              "hovie_30_minus_5": h30[score] - h5[score],
                              "full_minus_5": f[score] - h5[score], "full_minus_30": f[score] - h30[score]}
-                            for f, h5, h30 in latest_pairs]
+                            for f, h5, h30 in latest_pairs] if legacy else [
+        {"lecture_id": f["lecture_id"], "run_id": f["run_id"], "question_id": f["question_id"],
+         "full": f[score], NOTE_READY: h[score], "full_minus_hovie": f[score] - h[score]} for f, h in latest_pairs
+    ]
     tables["hovie_missing"] = [{k: r[k] for k in ("lecture_id", "run_id", "question_id", "condition", "answer_id")} |
                               {"reason": r["system_score_reason"] if score == "system_score" else r["claude_status"]}
                               for r in latest if r[score] is None]
     ci = []
-    for condition in BASE:
+    for condition in base:
         scores = [r for r in scope if r["condition"] == condition and r[score] is not None]
         for name in ("exact_pct", "normalized_quality_pct"):
             samples = [(r["lecture_id"], 100 * (r[score] == 2) if name == "exact_pct" else 50 * r[score])
                        for r in scores if name != "exact_pct" or r["question_type"] != TYPES[2]]
             ci.append({"condition": condition, "metric": name, **bootstrap(samples, repetitions, seed)})
-    for comp in EXPERIMENT2[:-1]:
+    for comp in experiment2[:-1]:
         sample = [(a["lecture_id"], 100 * (int(a[score] == 2) - int(b[score] == 2)))
                   for a, b in matched(scope, ("full", comp), score) if a["question_type"] != TYPES[2]]
         ci.append({"condition": f"full vs {comp}", "metric": "accuracy_difference_pp",

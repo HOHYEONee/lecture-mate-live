@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hovie Evaluation Recorder</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="dashboard.mjs"></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Hovie Evaluation Recorder</h1>
+    <p id="connection">연결을 확인하는 중</p>
+  </header>
+  <p id="message" role="status" hidden></p>
+  <section aria-labelledby="session-title">
+    <h2 id="session-title">평가 세션</h2>
+    <form id="start-form">
+      <label>확정 데이터셋 JSON <input id="dataset" type="file" accept=".json,application/json" required></label>
+      <div class="actions">
+        <label>노트 최대 대기 (초) <input id="note-wait" type="number" min="15" max="3600" value="120" required></label>
+        <label>답변 최대 대기 (초) <input id="answer-wait" type="number" min="15" max="3600" value="180" required></label>
+        <button type="submit" id="start">새 세션 시작</button>
+      </div>
+    </form>
+    <div class="actions">
+      <label>저장된 세션 <select id="sessions"></select></label>
+      <button id="resume">현재 강의 탭에 연결</button>
+      <button id="end">세션 종료</button>
+    </div>
+  </section>
+  <div id="evaluation" hidden>
+    <section aria-labelledby="lecture">
+      <div class="row">
+        <h2 id="lecture"></h2><strong id="progress"></strong>
+      </div>
+      <div class="actions">
+        <label>문항 <select id="questions"></select></label>
+        <button id="previous">이전 문항</button>
+        <button id="next">다음 문항</button>
+        <button id="activate">이 문항 계측</button>
+      </div>
+      <p id="meta" class="muted"></p>
+      <p id="trigger" class="pre"></p>
+      <blockquote id="question" class="pre"></blockquote>
+      <button id="copy" class="primary">질문 복사</button>
+    </section>
+    <section aria-labelledby="monitor-title">
+      <div class="row">
+        <h2 id="monitor-title">자동 감지</h2><strong id="readiness"></strong>
+      </div>
+      <dl id="monitor"></dl>
+    </section>
+    <section aria-labelledby="result-title">
+      <div class="row">
+        <h2 id="result-title">문항 기록</h2><strong id="outcome"></strong>
+      </div>
+      <label>시도 <select id="attempts"></select></label>
+      <p id="warnings" role="alert" hidden></p>
+      <dl id="timings"></dl>
+      <label>답변 원문 <pre id="answer"></pre></label>
+      <div id="annotations">
+        <label>특이사항 <textarea id="notes" rows="2"></textarea></label>
+        <button id="save-notes">특이사항 저장</button>
+        <button id="retry">현재 문항 재시도 준비</button>
+      </div>
+      <details id="manual">
+        <summary>수동 관측 · 보정</summary>
+        <form id="manual-form">
+          <label>이벤트 <select id="manual-type">
+            <option value="lecture_pause">강의 일시정지</option>
+            <option value="note_generation_start">노트 작성 시작</option>
+            <option value="note_generation_complete">노트 작성 완료</option>
+            <option value="note_ready_confirmed">정지 시점 맥락 반영 확인 (완료 시각 미확인)</option>
+            <option value="question_submit">질문 전송</option>
+            <option value="first_answer">첫 답변 표시</option>
+            <option value="answer_complete">전체 답변 완료</option>
+            <option value="generation_failure">기술적 답변 생성 실패</option>
+          </select></label>
+          <label>관측 시각 (비우면 현재 시각) <input id="manual-time" type="datetime-local" step="0.001"></label>
+          <label id="manual-text-label" hidden>실제 원문 <textarea id="manual-text" rows="4"></textarea></label>
+          <label>관측·보정 근거 <input id="manual-reason" required></label>
+          <button type="submit">수동 기록 저장</button>
+        </form>
+      </details>
+    </section>
+    <section aria-labelledby="export-title">
+      <h2 id="export-title">결과 내보내기</h2>
+      <button id="json">JSON</button>
+      <button id="csv">CSV</button>
+    </section>
+  </div>
+</main>
+</body>
+</html>

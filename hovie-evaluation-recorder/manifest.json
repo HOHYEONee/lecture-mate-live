@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Hovie Evaluation Recorder",
+  "description": "YouTube 및 Hovie 평가 이벤트를 로컬에 기록합니다.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "clipboardWrite", "alarms"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "Hovie Evaluation Recorder" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/watch*"],
+      "js": ["content/events.js", "content/youtube.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://hovernotes.io/extension/new*"],
+      "js": ["content/events.js", "content/answer.js", "content/hovie.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

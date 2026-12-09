@@ -6,6 +6,7 @@ from datetime import datetime
 from session_analyzer.analysis import number
 
 from ..dataset import TYPES
+from ..hovie import HOVIE_CONDITIONS, METRICS as HOVIE_TIMINGS, NOTE_READY
 from ..storage import CONDITIONS
 
 LATENCY = ("first_response", "total_response", "context", "api", "preprocess", "preprocess_snapshot_delay",
@@ -65,21 +66,43 @@ def tokens(result, attempts):
 
 
 def latency(identity, result, state, submitted, attempts, internal):
+    recorder = result.get("recorder") or {}
+    note_ready = identity.get("condition") == NOTE_READY
+    observed = (recorder.get("result") or {}).get("events") or {}
+    external_metrics = result.get("metrics") or {}
     recorded = {k + "_s": seconds(result.get(k + "_ms")) for k in LATENCY} if internal else {}
     if not internal:
         recorded = {k: number(result.get(k)) for k in ("first_response_s", "total_response_s", "question_wait_s")}
+        if note_ready:
+            recorded.update({key: number(external_metrics.get(key)) for key in HOVIE_TIMINGS
+                             if key != "first_response_sec"})
+            recorded["first_response_sec"] = recorded["first_response_s"]
+            recorded["complete_response_sec"] = recorded["total_response_s"]
+            recorded["pre_question_wait_sec"] = recorded["question_wait_s"]
     if state is not False:
         for metric in ("first_response_s", "total_response_s"):
             recorded[metric] = None
+        if note_ready:
+            for metric in ("first_response_sec", "complete_response_sec", "answer_stream_sec", "end_to_end_first_sec",
+                           "end_to_end_complete_sec", "system_first_response_sec", "system_complete_response_sec"):
+                recorded[metric] = None
+    external_first = recorded.get("first_response_s")
+    external_done = recorded.get("total_response_s")
+    submitted = submitted if internal else (observed.get("question_submit") or {}).get("timestamp")
+    first_at = result.get("first_text_at") if internal else (observed.get("first_answer") or {}).get("timestamp")
+    done_at = result.get("generated_at") if internal else (observed.get("answer_complete") or {}).get("timestamp")
     return {**identity, "generation_failed": state, **recorded,
             "sample_kind": ("success_retry" if len(attempts) > 1 else "success_first" if attempts else "retry_unrecorded")
             if state is False and internal else "success_external" if state is False else
             "failed" if state is True else "incomplete",
-            "request_start_basis": "조건 실제 시작" if internal else "Hovie 답변 요청 후 수동 계측",
-            "evaluation_submit_to_first_s": elapsed(submitted, result.get("first_text_at")) if state is False else None,
-            "evaluation_submit_to_done_s": elapsed(submitted, result.get("generated_at")) if state is False else None,
+            "request_start_basis": "조건 실제 시작" if internal else "Hovie 사용자 메시지 제출",
+            "measurement_method": result.get("measurement_method") if note_ready else "internal" if internal else "manual",
+            "evaluation_submit_to_first_s": (elapsed(submitted, first_at) if internal else external_first)
+            if state is False else None,
+            "evaluation_submit_to_done_s": (elapsed(submitted, done_at) if internal else external_done)
+            if state is False else None,
             "submitted_at": submitted, "condition_started_at": result.get("started_at"),
-            "first_text_at": result.get("first_text_at"), "generated_at": result.get("generated_at")}
+            "first_text_at": first_at, "generated_at": done_at}
 
 
 def frame_record(identity, result, snapshot, prompt):
@@ -116,12 +139,13 @@ def performance(review, rows, describe, matched, *, latest_conditions):
     for lecture in review.lectures.values():
         run = lecture.original["run"]
         questions = {q["question_id"]: q for q in run["questions"]}
+        dataset_questions = {q["question_id"]: q for q in run["dataset"]["questions"]}
         submissions = {s["question_id"]: s["metadata"] for s in run["submissions"]}
         aid_to_identity = {}
         by_answer = defaultdict(list)
         for row in run["attempts"]:
             by_answer[row["answer_id"]].append({**row["record"], "attempt_no": row["attempt_no"]})
-        hovie = [{**h, "condition_id": {"base_5s": "hovie_5s", "additional_30s": "hovie_30s"}[h["variant"]]}
+        hovie = [{**h, "condition_id": HOVIE_CONDITIONS[h["variant"]]}
                  for h in run["hovie"]]
         for r in [*run["conditions"], *hovie]:
             qid, cond, aid = r["question_id"], r["condition_id"], r["answer_id"]
@@ -130,6 +154,8 @@ def performance(review, rows, describe, matched, *, latest_conditions):
                 continue
             identity = {key: row[key] for key in ("run_id", "lecture_id", "question_id", "question_type",
                                                   "answer_id", "condition", "scope")}
+            if cond == NOTE_READY:
+                identity["question_flow"] = "follow_up" if dataset_questions[qid]["follow_up"] else "standalone"
             aid_to_identity[aid] = identity
             result = r.get("result") or r.get("record") or {}
             internal = cond in CONDITIONS
@@ -141,21 +167,29 @@ def performance(review, rows, describe, matched, *, latest_conditions):
             row["source_status"] = final_status
             row["context_refs"] = r.get("input")
             latency_rows.append(latency(identity, result, state, submitted, trail, internal))
-            counted = len(trail) if trail else None
+            external_trail = [entry for entry in (result.get("recorder") or {}).get("attempts", ())
+                              if entry.get("outcome") in {"saved", "failed"} and entry.get("submitted_question")]
+            counted = len(trail) if trail else len(external_trail) or None
             requested = (1 if r.get("started_at") or trail or result.get("started_at") or state is False
-                         else None) if internal else 1
+                         else None) if internal else counted or 1
+            if external_trail:
+                row["retried"] = len(external_trail) > 1
             stability_rows.append({
                 **identity, "final_status": final_status, "request_count": requested,
                 "success": int(state is False), "terminal_failure": int(state is True),
                 "missing_outcome": int(state is None),
-                "first_attempt_failure": int(trail[0]["state"] == "failed") if trail else None,
+                "first_attempt_failure": int(trail[0]["state"] == "failed") if trail
+                else int(external_trail[0]["outcome"] == "failed") if external_trail else None,
                 "attempts_observed": counted, "retried_answers": int(counted > 1) if counted else None,
                 "retry_count": max(counted - 1, 0) if counted else None,
                 "recovered_after_retry": int(counted > 1 and state is False) if counted else None,
             })
             if not internal and state is True:
-                events.append({**identity, "event_source": "manual_hovie", "error_code": None, "category": "unclassified",
-                               "event_at": result.get("recorded_at"), "detail": result.get("notes")})
+                failure = ((result.get("recorder") or {}).get("result") or {}).get("events", {}).get("generation_failure") or {}
+                reason = failure.get("data", {}).get("reason")
+                events.append({**identity, "event_source": "hovie_recorder" if failure else "manual_hovie",
+                               "error_code": reason, "category": "timeout" if reason == "answer_timeout" else "unclassified",
+                               "event_at": failure.get("timestamp") or result.get("recorded_at"), "detail": result.get("notes")})
             if not internal:
                 continue
             token_rows.append({**identity, **tokens(result, trail)})
@@ -193,6 +227,9 @@ def performance(review, rows, describe, matched, *, latest_conditions):
 
     normal_metrics = (*(f"{metric}_s" for metric in LATENCY), "evaluation_submit_to_first_s",
                       "evaluation_submit_to_done_s", "question_wait_s")
+    modern = NOTE_READY in latest_conditions
+    if modern:
+        normal_metrics += HOVIE_TIMINGS
     base_latency_rows = [r for r in latency_rows if r["scope"] == "base"]
     latest_latency_rows = [r for r in latency_rows if r["question_type"] == TYPES[-1]
                            and r["condition"] in latest_conditions]
@@ -200,13 +237,15 @@ def performance(review, rows, describe, matched, *, latest_conditions):
     def measurement_basis(row):
         metric, internal = row["metric"], row["condition"] in CONDITIONS
         if metric in ("first_response_s", "total_response_s"):
-            return "내부 조건 실제 시작부터 성공 시 첫 텍스트·완료까지" if internal else "Hovie 답변 요청 이후 수동 계측"
+            return "내부 조건 실제 시작부터 성공 시 첫 텍스트·완료까지" if internal else "Hovie 질문 전송부터 첫 본문·완료까지"
         if metric == "question_wait_s":
             return None if internal else "Hovie 질문 전 대기"
-        if not internal:
-            return None
         if metric in ("evaluation_submit_to_first_s", "evaluation_submit_to_done_s"):
             return "평가 질문 전송부터 첫 텍스트·완료까지"
+        if metric in HOVIE_TIMINGS:
+            return None if internal else "Hovie DOM 관측 또는 수동 보정 · 노트 갱신 대기는 맥락 준비의 대리 지표"
+        if not internal:
+            return None
         return f"STEP 1 {metric.removesuffix('_s')}_ms (초 환산)"
 
     def timing_summary(records, dimensions, metrics, scope):
@@ -216,7 +255,11 @@ def performance(review, rows, describe, matched, *, latest_conditions):
     latency_stats = timing_summary(base_latency_rows, ("condition",), normal_metrics, "base")
     latency_stats += timing_summary(base_latency_rows, ("lecture_id", "condition"), normal_metrics, "base")
     latency_stats += timing_summary(base_latency_rows, ("condition", "sample_kind"), normal_metrics, "base")
-    latest_metrics = ("first_response_s", "total_response_s", "question_wait_s")
+    if modern:
+        latency_stats += timing_summary([r for r in base_latency_rows if r.get("question_flow")],
+                                        ("condition", "question_flow"), HOVIE_TIMINGS, "base")
+    latest_metrics = ("evaluation_submit_to_first_s", "evaluation_submit_to_done_s", *HOVIE_TIMINGS) if modern else (
+        "first_response_s", "total_response_s", "question_wait_s")
     latest_latency = timing_summary(latest_latency_rows, ("condition",), latest_metrics, "latest")
     latest_latency += timing_summary(latest_latency_rows, ("lecture_id", "condition"), latest_metrics, "latest")
     failed_attempts = [r for r in attempts if r["state"] == "failed"]

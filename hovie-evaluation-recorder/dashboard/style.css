@@ -1,0 +1,47 @@
+* { box-sizing: border-box; }
+:root {
+  color-scheme: light;
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+  background: #f1f5f8;
+  color: #192b38;
+  line-height: 1.55;
+}
+body { margin: 0; }
+main { max-width: 58rem; padding: 1.8rem 1.1rem 4rem; margin: 0 auto; }
+header { margin-bottom: 1.25rem; }
+h1 { font-size: clamp(1.4rem, 4vw, 2rem); margin: 0; letter-spacing: -.03em; }
+h2 { font-size: 1.125rem; margin: 0; }
+p { margin: .55rem 0; }
+section { padding: 1.1rem; margin-bottom: .85rem; background: #fff; border: 1px solid #cfdae2; border-radius: .6rem; }
+.row, .actions { display: flex; align-items: end; flex-wrap: wrap; gap: .55rem; }
+.row { justify-content: space-between; align-items: baseline; margin-bottom: .55rem; }
+.actions { margin: .65rem 0; }
+label { display: block; font-weight: 600; font-size: .92rem; margin: .35rem 0; }
+.actions label { margin: 0; }
+input, textarea, select, button { font: inherit; color: inherit; min-width: 0; }
+input, textarea, select, button { border: 1px solid #9aadb9; background: #fff; padding: .42rem .6rem; border-radius: .35rem; }
+input[type=number] { max-width: 6rem; }
+textarea, #manual-reason { display: block; width: 100%; }
+button { cursor: pointer; font-weight: 650; }
+button:disabled { cursor: default; color: #637583; background: #eff4f7; border-color: #c9d4db; }
+button:enabled:hover { background: #e9f1f9; }
+button.primary:enabled { background: #164f82; color: #fff; border-color: #164f82; }
+button.primary:enabled:hover { background: #0d3b65; }
+:focus-visible { outline: 3px solid #1a68ad; outline-offset: 2px; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .65rem; margin: .7rem 0; }
+dl div { border-top: 1px solid #d4dee7; padding-top: .35rem; }
+dt { color: #425665; font-size: .9rem; }
+dd { margin: 0; font-weight: 650; }
+blockquote { margin: .8rem 0; padding: .75rem 1rem; border-left: 3px solid #236398; background: #eef5fb; }
+.pre, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre { font: inherit; font-weight: 400; background: #f1f5f8; padding: .75rem; min-height: 2.75rem; max-height: 27rem; overflow: auto; }
+.muted, #connection { color: #435867; }
+#message, #warnings { color: #71381c; background: #fff3e9; padding: .6rem .85rem; border-radius: .35rem; }
+#outcome, #readiness { color: #174e78; }
+#manual { margin-top: .8rem; }
+#manual summary { cursor: pointer; font-weight: 650; }
+[hidden] { display: none !important; }
+@media (max-width: 35rem) {
+  .actions > label { flex: 1 0 100%; }
+  input[type=file] { max-width: 100%; }
+}

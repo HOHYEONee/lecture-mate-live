@@ -15,6 +15,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!hovie-evaluation-recorder/lib/
 lib64/
 parts/
 sdist/

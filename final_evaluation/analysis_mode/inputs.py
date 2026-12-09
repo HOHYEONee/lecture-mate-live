@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from ..dataset import Dataset, QIDS, TYPES
+from ..hovie import NOTE_READY
 from ..scoring.claude import ClaudeScoring, PROMPT_HASH, PROMPT_VERSION
 from ..scoring.packages import (
     IMAGE_LIMIT, IMAGE_NAME, JSON_LIMIT, MAX_IMAGES, ORIGINAL, SCHEMA, TEAM, Evidence,
@@ -104,7 +105,7 @@ def read_original(archive):
         slot = qid, condition, variant
         require(uuid4_hex(aid) and aid not in by_id and qid in QIDS and slot not in slots
                 and ((condition in CONDITIONS and variant is None)
-                     or (condition == "hovie" and (variant == "base_5s"
+                     or (condition == "hovie" and (variant in (NOTE_READY, "base_5s")
                          or variant == "additional_30s" and qtypes[qid] == TYPES[-1]))),
                 "원본에 중복 답변 또는 잘못된 문항·실험 조건이 있습니다.")
         by_id[aid] = row
