@@ -1,5 +1,7 @@
 # CLUE 공식 평가
 
+**온라인 강의의 실시간 맥락을 이해하는 멀티모달 AI 학습 보조 시스템 개발**
+
 이 브랜치는 CLUE의 맥락 선택 효과와 서비스 비교를 검증하는 평가 도구를 관리합니다. 답변 생성, Hovie 기록 가져오기, 블라인드 채점, 인간 합의, Claude 보조 평가와 오프라인 분석을 지원합니다.
 
 - **평가 기준 버전 `evaluation-v1.0`** · `e7e6cfb`. [버전 소스](https://github.com/HOHYEONee/lecture-mate-live/tree/evaluation-v1.0) · [평가 버전 ZIP](https://github.com/HOHYEONee/lecture-mate-live/archive/refs/tags/evaluation-v1.0.zip)
