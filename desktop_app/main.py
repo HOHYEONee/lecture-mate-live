@@ -80,7 +80,7 @@ def configure_environment(root: Path, *, service_gpu: bool | None = None) -> Non
         if service_gpu is None:
             service_gpu = bool(nvidia_gpus())
         os.environ.update(
-            CLUE_EVALUATION_MODE="full", CLUE_FRAME_CLASSIFIER="auto" if service_gpu else "cpu",
+            CLUE_FRAME_CLASSIFIER="auto" if service_gpu else "cpu",
             CLUE_ASR_DEVICE="auto" if service_gpu else "cpu",
             CLUE_ASR_MODEL=GPU_WHISPER if service_gpu else CPU_WHISPER,
             CLUE_ENABLE_AUDIO="1", CLUE_FAKE_LLM="0",

@@ -31,7 +31,7 @@ from desktop_app.adapters import (
     enqueue_event,
     protocol_adapters,
 )
-from desktop_app.controller import DesktopController, _ModeModules
+from desktop_app.controller import DesktopController, _ModelPreparation
 from desktop_app.controller import default_controller
 from desktop_app.main import PrivateLogFormatter, load_project_environment
 from desktop_app.main_window import ConversationView, MainWindow
@@ -336,11 +336,10 @@ class DesktopControllerTests(unittest.TestCase):
         controller, frame, _, _ = self.make_controller()
         ready = Event()
         controller._model_status = "pending"
-        frame.capture_settings = {"store_every_frame": True}
         frame.prepare_model = Mock()
         frame.release_model = Mock()
-        controller._mode_modules = _ModeModules(
-            frame, controller.context_qa, (("test", lambda: ready.wait(3)),),
+        controller._model_preparation = _ModelPreparation(
+            frame, (("test", lambda: ready.wait(3)),),
         )
         first = CaptureRegion(0, 0, 10, 10)
         latest = CaptureRegion(0, 0, 20, 20)
@@ -372,11 +371,10 @@ class DesktopControllerTests(unittest.TestCase):
             release.wait(3)
 
         controller._model_status = "pending"
-        frame.capture_settings = {"store_every_frame": True}
         frame.prepare_model = Mock()
         frame.release_model = Mock()
-        controller._mode_modules = _ModeModules(
-            frame, controller.context_qa, (("test", prepare),),
+        controller._model_preparation = _ModelPreparation(
+            frame, (("test", prepare),),
         )
         controller.request_start(CaptureRegion(0, 0, 10, 10), "default")
         self.assertTrue(entered.wait(3))
@@ -848,6 +846,8 @@ class DesktopControllerTests(unittest.TestCase):
             rows = [label.text() for label in dialog.findChildren(QLabel)]
             self.assertTrue(any("전체 화면" in row for row in rows))
             self.assertTrue(any("캡처 대상" in row for row in rows))
+            self.assertTrue(any("수집 상태" in row for row in rows))
+            self.assertFalse(any("평가 모드" in row for row in rows))
             self.assertEqual(dialog.size(), TutorialDialog(window).size())
             return dialog.result()
 

@@ -38,7 +38,7 @@ CLUE는 온라인 강의의 화면과 음성을 실시간으로 수집하고, �
 
 ### 3-1. OpenAI API 키 설정
 
-앱 상단의 **i 버튼(사용 안내 및 API 키 설정)**에서 API 키를 입력하거나 변경합니다. API 키는 [OpenAI API 플랫폼](https://platform.openai.com/api-keys)에서 발급받을 수 있습니다.
+앱 상단의 **i 버튼(API 키 설정 및 사용 안내)**에서 API 키를 입력하거나 변경합니다. API 키는 [OpenAI API 플랫폼](https://platform.openai.com/api-keys)에서 발급받을 수 있습니다.
 
 ChatGPT 구독과 OpenAI API 사용료는 별개입니다. API 키와 사용 가능한 결제 및 모델 권한이 필요하며, 실제 질의응답 시 API 사용량에 따라 비용이 발생할 수 있습니다. 키가 없어도 화면과 음성 수집은 사용할 수 있습니다.
 
@@ -46,9 +46,8 @@ ChatGPT 구독과 OpenAI API 사용료는 별개입니다. API 키와 사용 가
 
 1. 시청할 온라인 강의 영상을 엽니다.
 2. CLUE에서 **강의 화면 영역 선택** 또는 상단의 **프로그램 창 선택**을 이용하여 강의 화면을 지정합니다.
-3. 상단의 실행 모드는 기본값인 **CLUE Full**을 유지합니다.
-4. 모델 준비 상태를 확인한 뒤 시작 버튼을 눌러 수집을 시작합니다.
-5. 강의를 재생합니다. CLUE가 화면과 시스템 오디오를 수집하여 질의응답에 필요한 맥락을 구성합니다.
+3. 모델 준비 상태를 확인한 뒤 시작 버튼을 눌러 수집을 시작합니다.
+4. 강의를 재생합니다. CLUE가 화면과 시스템 오디오를 수집하여 질의응답에 필요한 맥락을 구성합니다.
 
 강의 소리는 Windows의 기본 출력 장치를 사용합니다. 강의와 관련 없는 시스템 소리 및 알림이 함께 수집되지 않도록 주의해 주세요.
 
@@ -108,7 +107,7 @@ flowchart LR
 
 ## 7. 개발 및 평가 참고
 
-일반 사용은 **CLUE Full** 모드를 선택합니다. 비교 실험에서는 앱의 Recent-window 모드 및 별도의 공식 평가 프로그램(`evaluation` 브랜치)을 사용합니다. [평가 모드와 지표](docs/recent-window-evaluation.md)
+공식 비교 실험은 [evaluation 브랜치](https://github.com/HOHYEONee/lecture-mate-live/tree/evaluation)의 평가 프로그램에서 실행합니다. [기존 Recent-window 세션과 지표](docs/recent-window-evaluation.md)
 
 개발 및 실행 진단 시에는 저장소 루트에서 다음 PowerShell 명령을 사용할 수 있습니다.
 

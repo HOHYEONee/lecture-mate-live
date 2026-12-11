@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QComboBox
 
 from core import SessionManager
 from desktop_app.controller import production_controller
@@ -43,7 +43,7 @@ class DesktopPreparationTests(unittest.TestCase):
             QTest.qWait(10)
         self.fail(message)
 
-    def test_whisper_preloads_once_and_modes_follow_the_gui_selection(self):
+    def test_legacy_mode_setting_starts_full_and_reuses_prepared_whisper(self):
         entered, release = Event(), Event()
         model_threads = []
 
@@ -91,45 +91,38 @@ class DesktopPreparationTests(unittest.TestCase):
                 self.wait_for(entered.is_set, "Whisper was not preloaded")
                 self.assertNotEqual(model_threads[0], get_ident())
                 self.assertEqual(window.model_status_label.text(), "모델 준비 중…")
-                embedding_lookup.assert_not_called()
+                embedding_lookup.assert_called_once_with("sentence_transformers")
                 source.prepare.assert_not_called()
                 window._region_selected(REGION)
                 window.start_button.click()
                 self.assertIsNone(controller.session)
                 self.assertTrue(controller.start_requested)
-                self.assertFalse(window.evaluation_mode_select.isEnabled())
-                with self.assertRaisesRegex(RuntimeError, "녹화가 끝난 뒤"):
-                    controller.set_evaluation_mode("full")
+                self.assertFalse(any(
+                    combo.accessibleName() == "평가 모드" for combo in window.findChildren(QComboBox)
+                ))
                 release.set()
-                self.wait_for(lambda: controller.state == SessionState.RUNNING, "Baseline did not start")
+                self.wait_for(lambda: controller.state == SessionState.RUNNING, "Full did not start")
                 self.assertEqual(controller.model_status, "ready")
-                baseline = controller.session
+                first_session = controller.session
                 source.prepare.assert_called_once_with("default")
                 self._ask_and_stop(controller, answers)
-                self.assertTrue(window.evaluation_mode_select.isEnabled())
-
-                select = window.evaluation_mode_select
-                select.setCurrentIndex(select.findData("full"))
-                self.wait_for(lambda: controller.model_status == "ready", "Full did not prepare")
-                self.assertEqual(controller.evaluation_mode, "full")
                 self.assertEqual(controller.frame_processor.capture_settings["store_every_frame"], False)
-                self.assertEqual(baseline.output_queue.unfinished_tasks, 0)
+                self.assertEqual(first_session.output_queue.unfinished_tasks, 0)
                 transcriber.prepare.assert_called_once_with()
-                embedding_lookup.assert_called_once_with("sentence_transformers")
                 window._region_selected(REGION)
                 window.start_button.click()
                 self.wait_for(lambda: controller.state == SessionState.RUNNING, "Full did not start")
-                full = controller.session
+                second_session = controller.session
                 self._ask_and_stop(controller, answers)
                 transcriber.prepare.assert_called_once_with()
                 self.assertEqual(source.start.call_count, 2)
 
-                first, second = [analyze(read_session(s.session_dir)) for s in (baseline, full)]
-                self.assertEqual(first["summary"]["evaluation_strategy"], "recent_window")
-                self.assertEqual(second["summary"]["evaluation_strategy"], "full")
-                self.assertEqual(first["summary"]["snapshot_submit"], 0)
-                self.assertEqual(second["summary"]["snapshot_submit"], 1)
-                self.assertEqual([item["summary"]["question_count"] for item in (first, second)], [1, 1])
+                for session in (first_session, second_session):
+                    summary = analyze(read_session(session.session_dir))["summary"]
+                    self.assertEqual(summary["evaluation_strategy"], "full")
+                    self.assertEqual(summary["snapshot_start"], 1)
+                    self.assertEqual(summary["snapshot_submit"], 1)
+                    self.assertEqual(summary["question_count"], 1)
             finally:
                 release.set()
                 if controller.state in {SessionState.RUNNING, SessionState.ERROR}:
@@ -146,7 +139,7 @@ class DesktopPreparationTests(unittest.TestCase):
         controller.stop_session()
         self.wait_for(lambda: controller.state == SessionState.IDLE, "capture did not stop")
 
-    def test_full_preloads_rag_and_skips_stale_work_when_switched(self):
+    def test_model_preparation_coalesces_requests_and_preloads_rag(self):
         frame_entered, release = Event(), Event()
         app_thread = get_ident()
 
@@ -157,12 +150,13 @@ class DesktopPreparationTests(unittest.TestCase):
 
         classify = SimpleNamespace(prepare=Mock(side_effect=prepare_frame),
                                    classify=Mock(return_value=FrameType.TEXT))
-        embedder = SimpleNamespace(prepare=Mock(side_effect=lambda: get_ident()),
+        worker_threads = []
+        embedder = SimpleNamespace(prepare=Mock(side_effect=lambda: worker_threads.append(get_ident())),
                                    model_name="fake-embedding")
-        reranker = SimpleNamespace(prepare=Mock(side_effect=lambda: get_ident()))
+        reranker = SimpleNamespace(prepare=Mock(side_effect=lambda: worker_threads.append(get_ident())))
         with (
-            patch.dict(os.environ, {**ENVIRONMENT, "CLUE_EVALUATION_MODE": "full",
-                                   "CLUE_ENABLE_AUDIO": "0", "CLUE_USE_KO_RERANKER": "1"}, clear=True),
+            patch.dict(os.environ, {**ENVIRONMENT, "CLUE_ENABLE_AUDIO": "0",
+                                   "CLUE_USE_KO_RERANKER": "1"}, clear=True),
             patch("desktop_app.controller.find_spec", return_value=object()),
             patch("rag.embeddings.SentenceTransformerEmbedder", return_value=embedder),
             patch("rag.reranker.KoReranker", return_value=reranker),
@@ -170,23 +164,18 @@ class DesktopPreparationTests(unittest.TestCase):
                   return_value=classify) as classifier_factory,
         ):
             controller = production_controller()
+            self.addCleanup(controller.shutdown)
             controller.prepare_models()
             try:
                 self.wait_for(frame_entered.is_set, "Full did not load classifier")
-                controller.set_evaluation_mode("recent_window")
+                controller.prepare_models()
+                embedder.prepare.assert_not_called()
+                reranker.prepare.assert_not_called()
             finally:
                 release.set()
-            self.wait_for(lambda: controller.model_status == "ready", "Baseline did not prepare")
-            self.assertIsNone(controller.context_qa._rag)
-            embedder.prepare.assert_not_called()
-            reranker.prepare.assert_not_called()
-            classifier_factory.assert_called_once()
-
-            worker_threads = []
-            embedder.prepare.side_effect = lambda: worker_threads.append(get_ident())
-            reranker.prepare.side_effect = lambda: worker_threads.append(get_ident())
-            controller.set_evaluation_mode("full")
             self.wait_for(lambda: controller.model_status == "ready", "Full did not prepare")
+            controller.prepare_models()
+            classifier_factory.assert_called_once()
             self.assertIsNone(controller.session)
             embedder.prepare.assert_called_once_with()
             reranker.prepare.assert_called_once_with()
@@ -202,7 +191,6 @@ class DesktopPreparationTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {**ENVIRONMENT, "CLUE_ASR_DEVICE": "auto"}, clear=True),
             patch("desktop_app.runtime.automatic_audio_options", options),
-            patch("desktop_app.runtime.require_nvidia_gpu"),
         ):
             controller = production_controller()
             controller.prepare_models()

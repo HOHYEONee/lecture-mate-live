@@ -446,8 +446,8 @@ class BaselineServiceTests(unittest.TestCase):
             list(client.stream(LLMRequest("instructions", (TextPart("q"),))))
 
 
-class BaselineDesktopTests(unittest.TestCase):
-    def test_production_entry_point_keeps_mode_fixed_and_skips_snapshots(self):
+class LegacyRecentWindowDesktopTests(unittest.TestCase):
+    def test_production_uses_full_snapshots_with_a_legacy_evaluation_setting(self):
         app = QApplication.instance() or QApplication([])
 
         def wait_until(predicate):
@@ -461,10 +461,11 @@ class BaselineDesktopTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "CLUE_FAKE_LLM": "1", "CLUE_ENABLE_AUDIO": "0", "CLUE_EVALUATION_MODE": MODE,
-        }), patch("desktop_app.controller.find_spec", side_effect=AssertionError("embedding lookup")), \
-                patch("frame_processing.capture.WindowsWindowCapture.grab", side_effect=identical_image), \
-                patch.object(FrameProcessor, "capture_now", side_effect=AssertionError("snapshot")):
+            "CLUE_FRAME_CLASSIFIER": "cpu",
+        }), patch("desktop_app.controller.find_spec", return_value=None), \
+                patch("frame_processing.capture.WindowsWindowCapture.grab", side_effect=identical_image):
             controller = production_controller()
+            self.addCleanup(controller.shutdown)
             controller.session_manager = SessionManager(directory)
             events = []
             controller.answer_event_received.connect(events.append)
@@ -472,7 +473,7 @@ class BaselineDesktopTests(unittest.TestCase):
             try:
                 wait_until(lambda: controller.state == SessionState.RUNNING)
                 wait_until(lambda: controller.context_qa.store.count("frames") > 0)
-                os.environ["CLUE_EVALUATION_MODE"] = "full"
+                os.environ["CLUE_EVALUATION_MODE"] = "unknown-legacy-setting"
                 qid = controller.begin_question()
                 controller.submit_question(qid, "화면을 설명해 줘")
                 wait_until(lambda: any(isinstance(event, AnswerResult) for event in events))
@@ -485,9 +486,10 @@ class BaselineDesktopTests(unittest.TestCase):
                 controller.stop_session()
                 wait_until(lambda: controller.state == SessionState.IDLE)
             report = analyze(read_session(Path(directory) / sid))
-            self.assertEqual(report["summary"]["evaluation_strategy"], MODE)
+            self.assertEqual(report["summary"]["evaluation_strategy"], "full")
             self.assertEqual(report["summary"]["runtime_settings"]["capture"]["interval_s"], 1.0)
             self.assertEqual(report["summary"]["runtime_settings"]["capture_regions"][0]["width"], REGION.width)
             self.assertEqual(report["summary"]["runtime_settings"]["audio"]["enabled"], False)
-            self.assertEqual(report["summary"]["snapshot_start"], 0)
+            self.assertEqual(report["summary"]["snapshot_start"], 1)
+            self.assertEqual(report["summary"]["snapshot_submit"], 1)
             self.assertEqual(report["questions"][0]["status"], "completed")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from importlib.util import find_spec
 from itertools import chain
@@ -18,7 +17,6 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from core import SessionManager, SessionResources
 from context_qa.llm import openai_api_key_error
-from context_qa.recent_window import MODE as RECENT_WINDOW
 from interface_spec.contracts import (
     AnswerEvent,
     AnswerCancelled,
@@ -46,13 +44,11 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
-EVALUATION_MODES = {"full": "CLUE Full", RECENT_WINDOW: "Recent-window"}
 
 
-@dataclass(eq=False)
-class _ModeModules:
+@dataclass
+class _ModelPreparation:
     frame: FrameProcessor
-    context: ContextQAAPI
     rag_models: tuple[tuple[str, Callable[[], None]], ...] = ()
     prepared: bool = False
 
@@ -74,8 +70,6 @@ class DesktopController(QObject):
     runtime_notice = Signal(str)
     frame_capture_status_changed = Signal(str)
     operation_completed = Signal(str)
-    evaluation_mode_changed = Signal(str)
-    model_status_changed = Signal(str)
     answer_event_received = Signal(object)
     _module_answer_received = Signal(object)
     _module_error_received = Signal(object)
@@ -87,18 +81,13 @@ class DesktopController(QObject):
         context_qa: ContextQAAPI,
         session_manager: SessionManager | None = None,
         parent: QObject | None = None,
-        *,
-        evaluation_mode: str = "full",
     ) -> None:
         super().__init__(parent)
         self.session_manager = session_manager or SessionManager()
         self.frame_processor = frame_processor
         self.audio_processor = audio_processor
         self.context_qa = context_qa
-        self._evaluation_mode = evaluation_mode
-        self._mode_factory: Callable[[str], _ModeModules] | None = None
-        self._mode_modules: _ModeModules | None = None
-        self._preparing_modules: _ModeModules | None = None
+        self._model_preparation: _ModelPreparation | None = None
         self._model_status = "ready"
         self._closing = False
         self._session: SessionResources | None = None
@@ -136,48 +125,8 @@ class DesktopController(QObject):
         return self._session
 
     @property
-    def evaluation_mode(self) -> str:
-        return self._evaluation_mode
-
-    @property
-    def can_select_evaluation_mode(self) -> bool:
-        return (not self._closing and self._mode_factory is not None
-                and self._state == SessionState.IDLE and self._pending_operation is None
-                and not self.start_requested and not self._fatal_runtime_error)
-
-    @property
-    def supports_evaluation_modes(self) -> bool:
-        return self._mode_factory is not None
-
-    @property
     def model_status(self) -> str:
         return self._model_status
-
-    def set_evaluation_mode(self, mode: str) -> None:
-        if mode not in EVALUATION_MODES:
-            raise ValueError(f"unknown evaluation mode: {mode}")
-        if not self.can_select_evaluation_mode:
-            raise RuntimeError("녹화가 끝난 뒤 평가 모드를 변경할 수 있습니다.")
-        if self._evaluation_mode != mode:
-            self._apply_mode(mode, self._mode_factory(mode))
-        self.prepare_models()
-
-    def _apply_mode(self, mode: str, modules: _ModeModules) -> None:
-        previous = self._mode_modules
-        self._evaluation_mode = mode
-        self._mode_modules = modules
-        self.frame_processor, self.context_qa = modules.frame, modules.context
-        if previous is not None:
-            self._pool.submit(self._release_frame, previous)
-        self.evaluation_mode_changed.emit(mode)
-        self._set_model_status("preparing" if self._preparing_modules is not None else "pending")
-
-    @staticmethod
-    def _release_frame(modules: _ModeModules) -> None:
-        try:
-            modules.frame.release_model()
-        except Exception:
-            log.exception("Frame model cleanup failed")
 
     def _set_model_status(self, status: str) -> None:
         if self._model_status != status:
@@ -187,31 +136,29 @@ class DesktopController(QObject):
     def prepare_models(self, *, shown_at: float | None = None) -> None:
         if shown_at is not None:
             self._shown_at = shown_at
-        modules = self._mode_modules
-        if (self._closing or self._fatal_runtime_error or modules is None
-                or self._preparing_modules is not None or modules.prepared
+        preparation = self._model_preparation
+        if (self._closing or self._fatal_runtime_error or preparation is None
+                or self._model_status == "preparing" or preparation.prepared
                 or self._state != SessionState.IDLE or self._pending_operation is not None):
             return
-        self._preparing_modules = modules
-        worker = FunctionWorker("prepare_models", lambda: self._prepare_mode_models(modules))
+        worker = FunctionWorker("prepare_models", lambda: self._prepare_session_models(preparation))
         self._workers["prepare_models"] = worker
         worker.signals.completed.connect(self._on_models_prepared, Qt.ConnectionType.QueuedConnection)
         worker.signals.failed.connect(self._on_model_preparation_failed, Qt.ConnectionType.QueuedConnection)
         self._set_model_status("preparing")
         self._pool.submit(worker.run)
 
-    def _prepare_mode_models(self, modules: _ModeModules) -> None:
+    def _prepare_session_models(self, preparation: _ModelPreparation) -> None:
+        if preparation.prepared:
+            return
         started = perf_counter()
-        stages = list(modules.rag_models)
-        if not modules.frame.capture_settings["store_every_frame"]:
-            stages.insert(0, ("frame", modules.frame.prepare_model))
-        stages.insert(1, ("whisper", self._prepare_automatic_audio))
-        if modules.frame.capture_settings["store_every_frame"] and self._require_gpu_audio:
-            from .runtime import require_nvidia_gpu
-
-            stages.insert(0, ("NVIDIA", require_nvidia_gpu))
+        stages = (
+            ("frame", preparation.frame.prepare_model),
+            ("whisper", self._prepare_automatic_audio),
+            *preparation.rag_models,
+        )
         for name, prepare in stages:
-            if self._closing or modules is not self._mode_modules or modules.prepared:
+            if self._closing:
                 return
             stage_started = perf_counter()
             log.info("model %s preparation started", name)
@@ -220,9 +167,9 @@ class DesktopController(QObject):
             log.info("model %s preparation_ms=%.1f", name, (finished - stage_started) * 1000)
             if self._shown_at is not None:
                 log.info("model %s window_to_ready_ms=%.1f", name, (finished - self._shown_at) * 1000)
-        if not self._closing and modules is self._mode_modules:
+        if not self._closing:
             self._preopen_audio()
-            modules.prepared = True
+            preparation.prepared = True
             log.info("model preparation_total_ms=%.1f", (perf_counter() - started) * 1000)
 
     @Slot(str, object)
@@ -234,22 +181,17 @@ class DesktopController(QObject):
         self._finish_model_preparation(message)
 
     def _finish_model_preparation(self, error: str | None = None) -> None:
-        modules = self._preparing_modules
-        self._preparing_modules = None
         self._workers.pop("prepare_models", None)
         if self._closing:
-            return
-        if modules is not self._mode_modules:
-            self.prepare_models()
             return
         requested_at = self._start_requested_at
         self._start_requested_at = None
         if error is not None:
-            if modules.frame.gpu_failed:
+            if getattr(self.frame_processor, "gpu_failed", False) is True:
                 self._fatal_runtime_error = "프레임 GPU 상태를 복구할 수 없습니다. CLUE를 다시 시작하세요."
             self._set_model_status("failed")
             self.error_raised.emit(f"모델 준비 실패: {error}")
-        elif modules.prepared:
+        else:
             self._set_model_status("ready")
             if requested_at is not None:
                 log.info("recording wait_for_models_ms=%.1f", (perf_counter() - requested_at) * 1000)
@@ -338,8 +280,11 @@ class DesktopController(QObject):
         except Exception:
             log.exception("Audio model cleanup failed")
         finally:
-            if self._mode_modules is not None:
-                self._release_frame(self._mode_modules)
+            if self._model_preparation is not None:
+                try:
+                    self._model_preparation.frame.release_model()
+                except Exception:
+                    log.exception("Frame model cleanup failed")
 
     def start_session(self, region: CaptureRegion, audio_device_id: str) -> str:
         return self._start_session(region, audio_device_id, perf_counter())
@@ -352,9 +297,8 @@ class DesktopController(QObject):
         log.info("recording requested perf_s=%.6f", requested_at)
         self._region = region
         self._audio_device_id = audio_device_id
-        modules = self._mode_modules
-        session = (self.session_manager.start_session(start_paused=True) if modules is not None
-                   else self.session_manager.start_session())
+        preparation = self._model_preparation
+        session = self.session_manager.start_session(start_paused=preparation is not None)
         self._session = session
         log.info("recording session=%s request_to_session_ms=%.1f", session.session_id,
                  (perf_counter() - requested_at) * 1000)
@@ -364,12 +308,12 @@ class DesktopController(QObject):
             callback = self._module_error_callback()
             stage_started = perf_counter()
             try:
-                if modules is not None:
-                    self._prepare_mode_models(modules)
+                if preparation is not None:
+                    self._prepare_session_models(preparation)
                     if self._closing:
                         self._rollback_start(session)
                         return
-                    modules.frame.prepare_model(region)
+                    preparation.frame.prepare_model(region)
                     log.info("recording model_check_ms=%.1f", (perf_counter() - stage_started) * 1000)
                 stage_started = perf_counter()
                 self.frame_processor.set_region(region)
@@ -409,14 +353,12 @@ class DesktopController(QObject):
                         capture_regions=[{"at_ms": 0, **asdict(region)}],
                         audio=audio or {"enabled": False, "device_id": audio_device_id},
                     )
-                log.info("CLUE session %s evaluation strategy: %s", session.session_id, self._evaluation_mode)
-                self.runtime_notice.emit(f"평가 전략 · {EVALUATION_MODES[self._evaluation_mode]}")
             except Exception:
                 self._rollback_start(session)
                 raise
 
         self._schedule("start", start_modules)
-        if modules is not None and not modules.prepared:
+        if preparation is not None and not preparation.prepared:
             self._set_model_status("preparing")
         return session.session_id
 
@@ -575,9 +517,7 @@ class DesktopController(QObject):
             raise RuntimeError("a question is already active")
         question_id = uuid4().hex
         input_started_ms = self._session.clock.now_ms()
-        frame = None
-        if self._evaluation_mode != RECENT_WINDOW:
-            frame = self.frame_processor.capture_now(FrameSource.QUESTION_START)
+        frame = self.frame_processor.capture_now(FrameSource.QUESTION_START)
         draft = _QuestionDraft(question_id, input_started_ms, frame)
         self._question_drafts[question_id] = draft
         self._active_question_id = question_id
@@ -596,29 +536,18 @@ class DesktopController(QObject):
             raise RuntimeError("questions require a running session")
         if self._active_question_id != question_id:
             raise RuntimeError("question is not the active draft")
-        recent_window = self._evaluation_mode == RECENT_WINDOW
-        boundary = self.context_qa.recent_window_submission() if recent_window else nullcontext()
-        with boundary:
-            submitted_ns = None
-            submit_frame = None
-            if recent_window:
-                submitted_ns = self._session.clock.now_ns()
-                submitted_ms = submitted_ns // 1_000_000
-            else:
-                submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
-                submitted_ms = self._session.clock.now_ms()
-            request = QuestionRequest(
-                session_id=self._session.session_id,
-                question_id=question_id,
-                text=text,
-                input_started_ms=draft.input_started_ms,
-                submitted_ms=submitted_ms,
-                input_frame=draft.input_frame,
-                submit_frame=submit_frame,
-                submitted_ns=submitted_ns,
-            )
-            self._question_drafts.pop(question_id, None)
-            self.context_qa.ask_async(request)
+        submit_frame = self.frame_processor.capture_now(FrameSource.QUESTION_SUBMIT)
+        request = QuestionRequest(
+            session_id=self._session.session_id,
+            question_id=question_id,
+            text=text,
+            input_started_ms=draft.input_started_ms,
+            submitted_ms=self._session.clock.now_ms(),
+            input_frame=draft.input_frame,
+            submit_frame=submit_frame,
+        )
+        self._question_drafts.pop(question_id, None)
+        self.context_qa.ask_async(request)
 
     def cancel_question(self, question_id: str) -> None:
         self.context_qa.cancel_question(question_id)
@@ -660,7 +589,7 @@ class DesktopController(QObject):
             if operation == "start" and getattr(self.frame_processor, "gpu_failed", False) is True:
                 self._fatal_runtime_error = "프레임 GPU 상태를 복구할 수 없습니다. CLUE를 다시 시작하세요."
                 self._set_model_status("failed")
-            if operation == "start" and self._mode_modules is not None and not self._mode_modules.prepared:
+            if operation == "start" and self._model_preparation is not None and not self._model_preparation.prepared:
                 self._set_model_status("failed")
             self._set_state(SessionState.ERROR)
 
@@ -712,9 +641,6 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     from .disabled import DisabledAudioProcessor
     from .runtime import AutoFrameClassifier, CPU_WHISPER, GPU_WHISPER, automatic_audio_options
 
-    evaluation_mode = os.environ.get("CLUE_EVALUATION_MODE", "full").strip().lower()
-    if evaluation_mode not in EVALUATION_MODES:
-        raise ValueError("CLUE_EVALUATION_MODE must be 'full' or 'recent_window'")
     classifier_mode = os.environ.get("CLUE_FRAME_CLASSIFIER", "auto").strip().lower()
     capture_backend = WindowsWindowCapture()
 
@@ -744,47 +670,35 @@ def production_controller(parent: QObject | None = None) -> DesktopController:
     use_reranker = os.environ.get("CLUE_USE_KO_RERANKER", "0").strip().lower() in {"1", "true", "yes"}
     reranker_device = os.environ.get("CLUE_RERANKER_DEVICE", "cpu")
 
-    def make_mode(mode: str) -> _ModeModules:
-        recent_window = mode == RECENT_WINDOW
-        classifier_factory = None
-        if not recent_window:
-            if classifier_mode == "cpu":
-                from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
+    if classifier_mode == "cpu":
+        from frame_processing.experiments.heuristic import LayoutHeuristicClassifier
 
-                classifier_factory = LayoutHeuristicClassifier
-            elif classifier_mode in {"auto", "gpu"}:
-                def classifier_factory():
-                    return AutoFrameClassifier(
-                        controller.runtime_notice.emit, require_gpu=True,
-                    )
-            else:
-                raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
+        classifier_factory = LayoutHeuristicClassifier
+    elif classifier_mode in {"auto", "gpu"}:
+        def classifier_factory():
+            return AutoFrameClassifier(controller.runtime_notice.emit, require_gpu=True)
+    else:
+        raise ValueError("CLUE_FRAME_CLASSIFIER must be 'auto', 'cpu', or 'gpu'")
 
-        frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend,
-                               store_every_frame=recent_window)
-        embedder, reranker = None, None
-        rag_models = []
-        if not recent_window and find_spec("sentence_transformers") is not None:
-            from rag.embeddings import DEFAULT_EMBEDDING_REVISION, SentenceTransformerEmbedder
+    frame = FrameProcessor(classifier_factory=classifier_factory, backend=capture_backend)
+    embedder, reranker = None, None
+    rag_models = []
+    if find_spec("sentence_transformers") is not None:
+        from rag.embeddings import DEFAULT_EMBEDDING_REVISION, SentenceTransformerEmbedder
 
-            embedder = SentenceTransformerEmbedder(local_files_only=True, revision=DEFAULT_EMBEDDING_REVISION)
-            rag_models.append(("RAG 임베딩", embedder.prepare))
-        if not recent_window and use_reranker:
-            from rag.reranker import KoReranker
+        embedder = SentenceTransformerEmbedder(local_files_only=True, revision=DEFAULT_EMBEDDING_REVISION)
+        rag_models.append(("RAG 임베딩", embedder.prepare))
+    if use_reranker:
+        from rag.reranker import KoReranker
 
-            reranker = KoReranker(device=reranker_device)
-            rag_models.append(("RAG 재정렬", reranker.prepare))
-        context = create_context_qa(
-            fake_llm=fake_llm, rag="none" if recent_window else "hybrid", strategy=mode,
-            reranker=reranker, embedder=embedder,
-            wait_for_capture=frame.wait_for_periodic_delivery if recent_window else None,
-        )
-        return _ModeModules(frame, context, tuple(rag_models))
-
-    modules = make_mode(evaluation_mode)
-    controller = DesktopController(modules.frame, audio, modules.context, parent=parent, evaluation_mode=evaluation_mode)
-    controller._mode_factory = make_mode
-    controller._apply_mode(evaluation_mode, modules)
+        reranker = KoReranker(device=reranker_device)
+        rag_models.append(("RAG 재정렬", reranker.prepare))
+    context = create_context_qa(
+        fake_llm=fake_llm, rag="hybrid", strategy="full", reranker=reranker, embedder=embedder,
+    )
+    controller = DesktopController(frame, audio, context, parent=parent)
+    controller._model_preparation = _ModelPreparation(frame, tuple(rag_models))
+    controller._set_model_status("pending")
     controller.uses_real_qa = not fake_llm
     controller._require_gpu_audio = audio_enabled and audio_device in {"auto", "cuda"}
     if audio_enabled and audio_device == "auto":

@@ -17,7 +17,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QLabel,
     QHBoxLayout,
@@ -44,7 +43,7 @@ from interface_spec.contracts import (
 from context_qa.llm import openai_api_key_error
 
 from .api_key_dialog import ApiKeyDialog
-from .controller import DesktopController, EVALUATION_MODES
+from .controller import DesktopController
 from .region_selector import RegionSelector
 from .styles import ClueDialog, style_vertical_scrollbar
 from .tutorial import TutorialDialog
@@ -510,13 +509,6 @@ class MainWindow(QMainWindow):
         self.state_label.setObjectName("sessionState")
         self.elapsed_label = QLabel("00:00:00")
         self.elapsed_label.setObjectName("runtime")
-        self.evaluation_mode_select = QComboBox()
-        self.evaluation_mode_select.setAccessibleName("평가 모드")
-        for mode, label in EVALUATION_MODES.items():
-            self.evaluation_mode_select.addItem(label, mode)
-        self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(controller.evaluation_mode))
-        self.evaluation_mode_select.setVisible(controller.supports_evaluation_modes)
-        self.evaluation_mode_select.currentIndexChanged.connect(self._select_evaluation_mode)
         self.collection_label = QLabel("준비됨 — 영역을 선택해 시작하세요")
         self.collection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         right_layout.addWidget(self.collection_label)
@@ -576,7 +568,6 @@ class MainWindow(QMainWindow):
         runtime_row.addWidget(self.elapsed_label)
         runtime_row.addStretch(1)
         runtime_row.addWidget(self.model_status_label)
-        runtime_row.addWidget(self.evaluation_mode_select)
         actions_row = QHBoxLayout()
         actions_row.setSpacing(4)
         actions_row.addWidget(self.region_button_top)
@@ -610,7 +601,6 @@ class MainWindow(QMainWindow):
         controller.error_raised.connect(self._show_error)
         controller.runtime_notice.connect(self._show_runtime_notice)
         controller.frame_capture_status_changed.connect(self._show_frame_capture_status)
-        controller.evaluation_mode_changed.connect(self._show_evaluation_mode)
         controller.answer_event_received.connect(self._handle_answer_event)
 
         self._display_timer = QTimer(self)
@@ -687,19 +677,6 @@ class MainWindow(QMainWindow):
             self.controller.request_start(self._region, "default")
         except Exception as exc:
             self._show_error(str(exc))
-
-    @Slot(int)
-    def _select_evaluation_mode(self, _index: int) -> None:
-        try:
-            self.controller.set_evaluation_mode(self.evaluation_mode_select.currentData())
-        except (RuntimeError, ValueError) as exc:
-            self._show_evaluation_mode(self.controller.evaluation_mode)
-            self._show_error(str(exc))
-
-    @Slot(str)
-    def _show_evaluation_mode(self, mode: str) -> None:
-        with QSignalBlocker(self.evaluation_mode_select):
-            self.evaluation_mode_select.setCurrentIndex(self.evaluation_mode_select.findData(mode))
 
     @Slot()
     def _toggle_session(self) -> None:
@@ -1188,7 +1165,6 @@ class MainWindow(QMainWindow):
             ("창 모드", f"{window_mode} · {layout_mode}"),
             ("캡처 대상", self.region_label.text()),
             ("수집 상태", self.collection_label.text()),
-            ("평가 모드", EVALUATION_MODES[self.controller.evaluation_mode]),
         )
         for name, value in settings:
             row = QLabel(f"{name}  ·  {value}")
@@ -1330,9 +1306,6 @@ class MainWindow(QMainWindow):
     def _update_buttons(self) -> None:
         state = self.controller.state
         self._update_api_key_notice()
-        can_select_mode = self.controller.can_select_evaluation_mode
-        self.evaluation_mode_select.setEnabled(can_select_mode)
-        self.evaluation_mode_select.setToolTip("평가 모드" if can_select_mode else "현재 세션의 평가 모드")
         can_change_capture = state in (SessionState.IDLE, SessionState.PAUSED) and not self._busy
         self.region_button.setEnabled(can_change_capture)
         self.region_button_top.setEnabled(can_change_capture)

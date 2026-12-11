@@ -1,6 +1,6 @@
 # Recent-window Baseline 평가
 
-Recent-window Baseline은 Recent-window, Hovie, CLUE를 같은 강의와 질문으로 비교할 때 사용하는 CLUE의 평가 모드입니다.
+Recent-window Baseline은 CLUE Full, Hovie와 같은 강의 및 질문으로 비교한 평가 조건입니다. 이 문서는 기존 데스크톱 비교 구현과 저장된 세션의 지표를 설명합니다.
 
 | 조건 | CLUE `full` | `recent_window` |
 | --- | --- | --- |
@@ -11,22 +11,9 @@ Recent-window Baseline은 Recent-window, Hovie, CLUE를 같은 강의와 질문�
 
 두 모드의 창·영역 선택, 캡처 백엔드, 원본 픽셀 크기, JPEG 품질 90, 세션 시계, WASAPI Loopback, faster-whisper 경로를 공통으로 사용합니다. 둘 다 기본 오디오 전사 주기는 신규 5초와 직전 1초 중첩이며 청크 경계의 보류와 전사 후처리도 같습니다. 두 모드는 동일한 OpenAI Responses 설정, 스트리밍, 재시도, 응답 시간의 시작점과 종료 조건을 사용합니다. Baseline 프롬프트는 학습 파트너 역할과 근거·정정 규칙을 유지하고, 화면 참조 표현과 대화 주제 태그 지시만 해당 입력에 맞게 조정합니다.
 
-## 실행
+## 공식 평가 실행
 
-저장소 루트에서 Windows 설치 안내에 따라 Python 3.12 환경과 공통 ASR 모델을 먼저 준비합니다. 두 모드에서 동일한 `CLUE_ASR_DEVICE`, `CLUE_ASR_MODEL`, `CLUE_MODEL`, `CLUE_REASONING_EFFORT`, `CLUE_IMAGE_DETAIL`, `CLUE_MAX_OUTPUT_TOKENS` 설정을 적용합니다. Auto 음성 모드를 사용했다면 보고서에서 실제 활성 모델·장치·정밀도를 비교합니다.
-
-```powershell
-$env:CLUE_EVALUATION_MODE = 'recent_window'
-& .\.venv312\Scripts\python.exe -m desktop_app.main
-
-# 앱을 처음 열 때 CLUE Full을 선택하려면
-$env:CLUE_EVALUATION_MODE = 'full'
-& .\.venv312\Scripts\python.exe -m desktop_app.main
-```
-
-일반 실행은 `CLUE Full`에서 시작합니다. 앱 상단의 평가 모드 메뉴에서 대기 중인 앱을 `Recent-window`로 전환합니다. 수집 시작 후에는 모드를 고정하고, 각 세션의 `metadata.db`에 전략과 모델·장치 설정을 남깁니다. 실측에서는 도구 모음의 **OpenAI API 키 설정**에 키를 저장합니다. 개발 실행에서 `CLUE_FAKE_LLM=1`로 리허설할 수 있습니다.
-
-창이 표시되면 선택한 모드의 모델 가중치를 백그라운드에서 준비합니다. Whisper는 두 모드에서 공유하고, 화면 분류와 RAG 모델은 Full에 필요할 때 준비합니다. 준비 중에도 캡처 영역을 선택할 수 있습니다. 녹화를 먼저 누르면 준비가 끝난 뒤 수집을 시작합니다. WASAPI 장치는 모델 준비 중 사전 연결합니다. Full 분류기의 크기별 워밍업은 수집 시작 단계에서 진행합니다.
+공식 비교 실험은 [evaluation 브랜치의 평가 실행 가이드](https://github.com/HOHYEONee/lecture-mate-live/blob/evaluation/docs/evaluation-guide.md)를 따릅니다. 서비스 전용화 이전의 실행 명령과 UI는 [당시 README 및 평가 안내](https://github.com/HOHYEONee/lecture-mate-live/blob/091d472ebb2577deca1969f94391283fec5c4943/docs/recent-window-evaluation.md)에서 확인할 수 있습니다.
 
 각 세션에서 같은 강의 파일, 재생 위치와 시점, 재생 속도, 캡처 창 또는 영역, 질문 본문을 사용합니다. 수집이 시작된 뒤 강의를 재생하고 강의의 재생 시각을 기준으로 질문합니다. 공통 세션 시계는 사전 모델 준비가 끝난 뒤 수집 직전에 시작하며 일시정지 시간은 제외됩니다. Baseline의 30초, 10장, 5쌍은 고정입니다. Full 전용 `CLUE_MAX_FRAMES`, `CLUE_RECENT_WINDOW_MS`, 분류기·RAG 설정은 Baseline 선택에 영향을 주지 않습니다.
 
@@ -76,8 +63,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 - `frame_processing/recent_window.py`는 정기 저장 정책입니다. 공통 취득·저장과 `FrameProcessor`의 스케줄링 및 pause/resume/stop을 공유합니다.
 - `context_qa/recent_window.py`는 시간 기반 선택 정책입니다. `ContextQAService`가 전략에 맞는 선택기를 호출하고 프롬프트·LLM 어댑터·평가지표 저장을 공유합니다.
-- `desktop_app/controller.py`의 `production_controller()`는 모드를 조립합니다. 평가 전략 변경 시 이 지점과 `begin_question()`/`submit_question()`, 세션 시작 시 설정 저장, 캡처 완료와 큐 반영 요청의 연결을 확인합니다. Ablation 전략을 추가할 때는 여기서 프레임 정책과 선택기를 조합하고 고유한 전략 값을 저장합니다.
-- 현재 테스트는 원격 `main`의 `0b76496` 기준입니다. 12월 7일 최종 통합 이후 같은 명령으로 회귀 검증을 다시 실행하고 두 모드에서 실제 장치와 동일 질문을 확인합니다.
+- 현재 `desktop_app/controller.py`의 `production_controller()`는 Full을 구성합니다. 이전 Recent-window 저장 형식과 분석 호환성은 위 테스트와 세션 분석기에서 확인합니다.
 
 ## 알려진 한계
 
