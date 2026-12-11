@@ -84,7 +84,7 @@ cuBLAS·cuDNN 버전과 충돌하므로 통합 설치에서 제외합니다.
 
 공통 제약 파일은 직접 의존성의 버전 후보를 고정합니다. 동일한 환경을 재현해야 할 때는
 검증 머신의 Python·드라이버 버전과 `pip freeze`도 함께 기록하세요. OpenCV는
-`opencv-contrib-python` 한 종만 사용합니다. CPU 개발 환경은 [통합 실행 안내](docs/integration-runtime.md#실행)를 참고하세요.
+`opencv-contrib-python` 한 종만 사용합니다. CPU 개발 환경은 [통합 실행 안내](docs/integration-runtime.md#개발-실행)를 참고하세요.
 
 ## 시작 경로와 DLL 충돌
 
