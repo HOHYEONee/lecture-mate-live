@@ -72,12 +72,17 @@ class PrivateLogFormatter(logging.Formatter):
         return text.replace(str(Path.home()), "[user-home]")
 
 
-def configure_environment(root: Path) -> None:
+def configure_environment(root: Path, *, service_gpu: bool | None = None) -> None:
     load_project_environment(root)
     if "--service" in sys.argv[1:]:
+        from .runtime import CPU_WHISPER, GPU_WHISPER, nvidia_gpus
+
+        if service_gpu is None:
+            service_gpu = bool(nvidia_gpus())
         os.environ.update(
-            CLUE_EVALUATION_MODE="full", CLUE_FRAME_CLASSIFIER="auto",
-            CLUE_ASR_DEVICE="auto", CLUE_ASR_MODEL="large-v3-turbo",
+            CLUE_EVALUATION_MODE="full", CLUE_FRAME_CLASSIFIER="auto" if service_gpu else "cpu",
+            CLUE_ASR_DEVICE="auto" if service_gpu else "cpu",
+            CLUE_ASR_MODEL=GPU_WHISPER if service_gpu else CPU_WHISPER,
             CLUE_ENABLE_AUDIO="1", CLUE_FAKE_LLM="0",
         )
     cache = root / ".cache"
@@ -111,23 +116,25 @@ def main() -> int:
     log = logging.getLogger(__name__)
     try:
         from_launcher = "--launcher" in sys.argv[1:]
+        service_gpu = None
         if from_launcher:
             # The VBS uses 10 for a full repair and 11 for a models-only repair.
             if sys.version_info[:2] != (3, 12) or struct.calcsize("P") != 8:
                 log.warning("installation check requires Python 3.12 x64, found %s", sys.version)
                 return 10
-            from .runtime import missing_service_packages
+            from .runtime import missing_service_packages, nvidia_gpus
 
-            missing_packages = missing_service_packages()
+            service_gpu = bool(nvidia_gpus())
+            missing_packages = missing_service_packages(gpu=service_gpu)
             if missing_packages:
                 log.warning("installation check found missing packages: %s", ", ".join(missing_packages))
                 return 10
 
-        configure_environment(root)
+        configure_environment(root, service_gpu=service_gpu)
         if from_launcher:
             from .runtime import missing_service_models
 
-            missing_models = missing_service_models()
+            missing_models = missing_service_models(gpu=service_gpu)
             if missing_models:
                 log.warning("installation check found missing models: %s", ", ".join(missing_models))
                 return 11
@@ -169,7 +176,8 @@ def main() -> int:
                 controller.runtime_notice.emit(f"{gpu['name']} · 드라이버 {gpu['driver']}{memory}")
             if not inventory["nvidia"]:
                 adapters = ", ".join(adapter["Name"] for adapter in inventory["adapters"] if adapter.get("Name"))
-                controller.runtime_notice.emit(f"{adapters or '그래픽 장치 정보 없음'} · 모델 준비 중 CUDA 호환성을 확인합니다.")
+                device = "CPU 모드" if os.environ.get("CLUE_ASR_DEVICE") == "cpu" else "모델 준비 중 CUDA 호환성을 확인합니다."
+                controller.runtime_notice.emit(f"{adapters or '그래픽 장치 정보 없음'} · {device}")
 
         hardware_worker = FunctionWorker("hardware", report_hardware)
         QThreadPool.globalInstance().start(hardware_worker)

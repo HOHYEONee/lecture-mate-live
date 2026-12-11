@@ -1,6 +1,7 @@
 """Check desktop startup when Windows supplies no standard streams."""
 
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,8 @@ class DesktopEntrypointTests(unittest.TestCase):
                 patch.object(sys, "version_info", (3, 12)),
                 patch.object(entrypoint, "RotatingFileHandler", return_value=Mock()),
                 patch.object(entrypoint, "configure_environment") as configure,
-                patch.object(runtime, "missing_service_packages", return_value=packages),
+                patch.object(runtime, "nvidia_gpus", return_value=[]),
+                patch.object(runtime, "missing_service_packages", return_value=packages) as check_packages,
                 patch.object(runtime, "missing_service_models", return_value=models) as check_models,
                 patch.object(entrypoint.logging, "basicConfig"),
                 patch.object(entrypoint.logging, "getLogger"),
@@ -47,6 +49,25 @@ class DesktopEntrypointTests(unittest.TestCase):
                 self.assertEqual(entrypoint.main(), expected)
                 self.assertEqual(configure.called, not packages)
                 self.assertEqual(check_models.called, not packages)
+                check_packages.assert_called_once_with(gpu=False)
+                if not packages:
+                    check_models.assert_called_once_with(gpu=False)
+
+    def test_service_selects_cpu_without_nvidia_and_keeps_gpu_profile_when_detected(self):
+        for gpus, device, whisper in (([], "cpu", runtime.CPU_WHISPER),
+                                      ([{"index": 0}], "auto", runtime.GPU_WHISPER)):
+            with (
+                self.subTest(device=device),
+                patch.dict(os.environ),
+                patch.object(sys, "argv", ["desktop_app.main", "--service"]),
+                patch.object(entrypoint, "load_project_environment"),
+                patch.object(runtime, "nvidia_gpus", return_value=gpus),
+            ):
+                entrypoint.configure_environment(Path.cwd())
+                self.assertEqual(os.environ["CLUE_FRAME_CLASSIFIER"], device)
+                self.assertEqual(os.environ["CLUE_ASR_DEVICE"], device)
+                self.assertEqual(os.environ["CLUE_ASR_MODEL"], whisper)
+                self.assertEqual(os.environ["CLUE_FAKE_LLM"], "0")
 
     def test_headless_startup_sets_streams_before_imports_and_logs_traceback(self):
         script = textwrap.dedent("""
