@@ -159,7 +159,7 @@ $out = 'experiments/classification_run'
 
 ### 선택형 실험 환경과 명령
 
-- 휴리스틱은 공통 캡처 의존성으로 실행합니다. Paddle 두 모델은 [서비스 설치 환경](../README.md#Windows-설치)을 사용하며, `PP-DocLayout-S`는 이름에 맞는 공식 가중치 폴더를 지정합니다. [PaddleOCR 레이아웃 문서](https://www.paddleocr.ai/latest/en/version3.x/module_usage/layout_detection.html)
+- 휴리스틱은 공통 캡처 의존성으로 실행합니다. Paddle 두 모델은 [서비스 설치 환경](../README.md#windows-설치)을 사용하며, `PP-DocLayout-S`는 이름에 맞는 공식 가중치 폴더를 지정합니다. [PaddleOCR 레이아웃 문서](https://www.paddleocr.ai/latest/en/version3.x/module_usage/layout_detection.html)
 - SigLIP 2는 별도 Python 3.12 가상환경에 CUDA PyTorch 2.8.0, torchvision 0.23.0과
   `transformers==4.57.1 sentencepiece opencv-python`을 설치합니다. 모델 리비전
   `1b42688`을 로컬 폴더에 내려받아 사용합니다. [공식 가중치](https://huggingface.co/google/siglip2-large-patch16-384)

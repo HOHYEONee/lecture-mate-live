@@ -1,5 +1,7 @@
 # Recent-window Baseline 평가
 
+이 문서는 데스크톱 비교 구현과 저장 세션의 이력을 설명합니다. 공식 평가는 별도 Evaluation Mode에서 Full과 Recent-window를 포함한 다섯 내부 조건을 같은 스냅샷으로 실행합니다. [공식 조건과 실행 절차](final-evaluation.md#실험-조건) · [일반 서비스](https://github.com/HOHYEONee/lecture-mate-live/tree/main#readme)
+
 Recent-window Baseline은 Recent-window, Hovie, CLUE를 같은 강의와 질문으로 비교할 때 사용하는 CLUE의 평가 모드입니다.
 
 | 조건 | CLUE `full` | `recent_window` |
