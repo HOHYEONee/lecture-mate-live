@@ -19,7 +19,7 @@ CLUE는 온라인 강의의 화면과 시스템 오디오를 수집해, 시청 �
 
 1. Windows 10/11 x64에서 Python 3.12 x64와 Python Launcher를 설치합니다. [Python Windows 다운로드](https://www.python.org/downloads/windows/)
 2. v1.0.0 ZIP을 풀고 프로젝트 폴더에서 **CLUE 실행.vbs**를 더블클릭합니다. 처음 실행할 때는 인터넷에 연결한 상태에서 패키지와 모델 준비를 기다립니다. 이후에도 같은 파일로 실행합니다. [v1.0.0 ZIP 다운로드](https://github.com/HOHYEONee/lecture-mate-live/archive/refs/tags/v1.0.0.zip)
-3. 질문을 보내려면 상단 **i 버튼(API 키 설정 및 사용 안내)**에서 OpenAI API 키를 설정합니다. ChatGPT 구독과 API 결제는 별개입니다. 키 없이 화면과 음성 수집을 사용할 수 있습니다. [OpenAI API 키 발급](https://platform.openai.com/api-keys)
+3. 질문을 보내려면 상단의 **i 버튼**을 눌러 OpenAI API 키를 설정합니다. ChatGPT 구독과 API 결제는 별개입니다. 키 없이 화면과 음성 수집을 사용할 수 있습니다. [OpenAI API 키 발급](https://platform.openai.com/api-keys)
 
 | 환경 | 화면 분류 | 음성 전사 |
 | --- | --- | --- |
